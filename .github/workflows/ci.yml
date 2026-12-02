@@ -108,6 +108,7 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
+          no-cache-filters: runtime
           tags: local/${{ matrix.name }}:ci
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
