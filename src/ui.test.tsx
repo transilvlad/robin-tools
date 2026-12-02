@@ -553,11 +553,26 @@ describe('tool-key persistence and migration', () => {
     );
     expect((await screen.findAllByText('Complete')).length).toBeGreaterThan(0);
     vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.mocked(moduleApiFetch).mockRejectedValueOnce(new Error('Delete failed'));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    expect(await screen.findByText('Delete failed')).toBeTruthy();
+    expect(window.localStorage.getItem('robin-tools:tool:mx:history')).toContain('persist.example');
+    expect(screen.getAllByText('Complete').length).toBeGreaterThan(0);
+
     fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
     await waitFor(() =>
       expect(window.localStorage.getItem('robin-tools:tool:mx:history')).toBe('[]')
     );
     await waitFor(() => expect(screen.queryByText('Complete')).toBeNull());
+
+    fireEvent.change(screen.getByLabelText('Domain'), {
+      target: { value: 'new.example' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Run MX check' }));
+    await screen.findAllByText('Complete');
+    await waitFor(() =>
+      expect(window.localStorage.getItem('robin-tools:tool:mx:history')).toContain('new.example')
+    );
   });
 
   it('ignores a malformed tool entry while preserving valid unrelated legacy history', async () => {

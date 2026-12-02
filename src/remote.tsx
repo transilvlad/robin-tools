@@ -102,6 +102,8 @@ export function ModulePage({
   const [toolSelectorInput, setToolSelectorInput] = useState('');
   const [toolResult, setToolResult] = useState<CheckResult | null>(null);
   const [toolHistory, setToolHistory] = useState<CheckHistoryEntry[]>([]);
+  const [historyRevision, setHistoryRevision] = useState(0);
+  const historyRevisionRef = useRef(0);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [toolBulkText, setToolBulkText] = useState('');
   const [blocklistText, setBlocklistText] = useState('');
@@ -510,7 +512,9 @@ export function ModulePage({
     // target/selector) is authoritative — don't let a subsequent history
     // refresh (e.g. the recent-checks fetch resolving) clobber it with a
     // possibly different copy of the same entry.
+    // Ignore restoration queued before a successful history deletion.
     setToolResult((current) => {
+      if (historyRevision !== historyRevisionRef.current) return current;
       if (matchesCurrent(current)) return current;
       const match = toolHistory.find((entry) =>
         historyMatchesTarget(entry, targetType, targetValue, selector)
@@ -524,6 +528,7 @@ export function ModulePage({
     toolKey,
     toolSelectorInput,
     toolHistory,
+    historyRevision,
   ]);
 
   async function runTool() {
@@ -804,6 +809,7 @@ export function ModulePage({
 
     try {
       await fetchModuleJson(`/checks/history/${id}`, { method: 'DELETE' });
+      setHistoryRevision(++historyRevisionRef.current);
       setToolHistory((current) => {
         const next = current.filter((entry) => entry.id !== id);
         saveLocalHistory(
@@ -833,6 +839,7 @@ export function ModulePage({
     try {
       const params = new URLSearchParams({ toolKind: toolKey });
       await fetchModuleJson(`/checks/history?${params.toString()}`, { method: 'DELETE' });
+      setHistoryRevision(++historyRevisionRef.current);
       setToolHistory([]);
       setToolResult(null);
       saveLocalHistory(toolKey, []);
