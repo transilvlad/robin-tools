@@ -33,6 +33,17 @@ warning suppression is as strict as possible so it does not suppress other rules
 - Please ensure your merge request aligns to existing coding style and naming conventions for consistency.
 
 
+Dependency updates
+------------------
+- Dependabot pull requests, including major updates, are eligible for squash
+auto-merge after the complete CI workflow succeeds. The auto-merge workflow
+verifies the PR author, repository, target branch, and current head commit;
+new commits must pass CI again. Other authors' pull requests are excluded.
+- The repository's **Allow auto-merge** setting must be enabled. Required checks
+and reviews still apply. The workflow runs from the default branch and does not
+check out pull-request code. Container releases remain tied to version tags.
+
+
 Cosmetic changes
 ----------------
 - Changes that are cosmetic in nature and do not add anything substantial to the stability,
