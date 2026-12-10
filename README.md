@@ -80,7 +80,7 @@ Robin Tools can run two ways:
 - **Module mode** (default): embedded in Robin Admin, which proxies requests, authenticates the session, and provides admin identity/RBAC context. See "Docker integration" above.
 - **Standalone mode**: a single self-contained container with its own bundled PostgreSQL database and its own login, for people who want to run Robin Tools on its own — for example on an offline/local machine, or as an independent diagnostics box.
 
-### Standalone deployment
+### Standalone development
 
 ```bash
 cp .env.standalone.example .env.standalone
@@ -104,8 +104,29 @@ Standalone mode has two auth options, set via `ROBIN_TOOLS_AUTH_MODE`:
   network exposure (for example, fully offline use).
 
 For an example of installing standalone mode on a bare VPS with Nginx,
-Let's Encrypt, and systemd, see `examples/ansible/`. For plain Docker Compose
-examples of both deployment modes, see `examples/docker-compose/`.
+Let's Encrypt, and systemd, see `examples/ansible/`.
+
+## Production
+
+The root Compose files build from source and are for development. Production
+uses `deploy/`, which runs fixed images with read-only root filesystems, dropped
+capabilities, resource limits and rotated logs:
+
+| File | Mode | Images |
+|------|------|--------|
+| `deploy/compose.module.yaml` | Module, embedded in Robin Admin | Published `robin-tools` and `robin-tools-server` releases, preferably by digest |
+| `deploy/compose.standalone.yaml` | Standalone, with its own PostgreSQL and login | A release-specific tag built locally from `Dockerfile.standalone` |
+
+```bash
+install -m 600 deploy/production.env.example /etc/robin-tools/production.env
+# Fill in the values for your mode, then:
+docker compose --env-file /etc/robin-tools/production.env -f deploy/compose.module.yaml up -d
+```
+
+In module mode, give Robin Tools its own database and role rather than the suite
+superuser, and set `ROBIN_TOOLS_MODULE_PROXY_SECRET` to the secret Robin Admin
+sends to this module. Standalone mode publishes on loopback by default; put an
+HTTPS reverse proxy in front of it.
 
 ## Isolation model
 

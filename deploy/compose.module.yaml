@@ -1,0 +1,64 @@
+# Production module mode: published images only, embedded in Robin Admin. See the README "Production" section.
+name: ${ROBIN_TOOLS_PROJECT:-robin-tools}
+
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  ui:
+    <<: *hardening
+    image: ${ROBIN_TOOLS_UI_IMAGE:?Set the immutable robin-tools frontend image reference}
+    cap_add: [NET_BIND_SERVICE]
+    pids_limit: 100
+    cpus: ${ROBIN_TOOLS_UI_CPUS:-0.5}
+    mem_limit: ${ROBIN_TOOLS_UI_MEMORY:-256m}
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+      - /var/cache/nginx:size=32m,mode=1777
+      - /var/run:size=1m,mode=1777
+    networks:
+      admin-host:
+        aliases: [tools-frontend]
+
+  server:
+    <<: *hardening
+    image: ${ROBIN_TOOLS_SERVER_IMAGE:?Set the immutable robin-tools-server image reference}
+    init: true
+    pids_limit: 150
+    cpus: ${ROBIN_TOOLS_SERVER_CPUS:-1}
+    mem_limit: ${ROBIN_TOOLS_SERVER_MEMORY:-512m}
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    environment:
+      PORT: 3003
+      NODE_ENV: production
+      DEPLOYMENT_MODE: module
+      DB_HOST: ${ROBIN_TOOLS_DB_HOST:?Set the database host}
+      DB_PORT: ${ROBIN_TOOLS_DB_PORT:-5432}
+      DB_NAME: ${ROBIN_TOOLS_DB_NAME:-robin_tools}
+      DB_USER: ${ROBIN_TOOLS_DB_USER:-robin_tools}
+      DB_PASSWORD: ${ROBIN_TOOLS_DB_PASSWORD:?Set the dedicated database password}
+      MODULE_PROXY_SECRET: ${ROBIN_TOOLS_MODULE_PROXY_SECRET:?Set the module secret Robin Admin sends to robin-tools}
+      ROBIN_ADMIN_IDENTITY_TRUST_FILE: /run/robin-admin-identity/trust.json
+      ROBIN_PTR_RESOLVERS: ${ROBIN_PTR_RESOLVERS:-}
+      ROBIN_TOOLS_ALLOW_PRIVATE_PROBES: ${ROBIN_TOOLS_ALLOW_PRIVATE_PROBES:-false}
+    volumes:
+      - admin-trust:/run/robin-admin-identity:ro
+    networks:
+      admin-host:
+        aliases: [tools-backend]
+
+volumes:
+  admin-trust:
+    external: true
+    name: ${ROBIN_TOOLS_ADMIN_TRUST_VOLUME:?Set the Robin Admin public-trust volume}
+
+networks:
+  admin-host:
+    external: true
+    name: ${ROBIN_TOOLS_ADMIN_NETWORK:?Set the Robin Admin module network}

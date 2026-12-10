@@ -1,0 +1,75 @@
+# Production standalone mode: a locally built release image with its own database and login.
+# See the README "Production" section.
+name: ${ROBIN_TOOLS_PROJECT:-robin-tools-standalone}
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  app:
+    <<: *hardening
+    image: ${ROBIN_TOOLS_IMAGE:?Set the release-specific standalone image tag built from Dockerfile.standalone}
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    pids_limit: 150
+    cpus: ${ROBIN_TOOLS_CPUS:-1}
+    mem_limit: ${ROBIN_TOOLS_MEMORY:-512m}
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    ports:
+      - "${ROBIN_TOOLS_BIND_ADDRESS:-127.0.0.1}:${ROBIN_TOOLS_PORT:-3003}:3003"
+    environment:
+      PORT: 3003
+      NODE_ENV: production
+      DEPLOYMENT_MODE: standalone
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: robin_tools
+      DB_USER: robin_tools
+      DB_PASSWORD: ${ROBIN_TOOLS_DB_PASSWORD:?Set a strong database password}
+      MODULE_PROXY_SECRET: ${ROBIN_TOOLS_MODULE_PROXY_SECRET:?Set a long random value}
+      ROBIN_TOOLS_AUTH_MODE: ${ROBIN_TOOLS_AUTH_MODE:-basic}
+      ROBIN_TOOLS_AUTH_USERNAME: ${ROBIN_TOOLS_AUTH_USERNAME:-admin}
+      ROBIN_TOOLS_AUTH_PASSWORD_HASH: ${ROBIN_TOOLS_AUTH_PASSWORD_HASH:-}
+      ROBIN_PTR_RESOLVERS: ${ROBIN_PTR_RESOLVERS:-}
+      ROBIN_TOOLS_ALLOW_PRIVATE_PROBES: ${ROBIN_TOOLS_ALLOW_PRIVATE_PROBES:-false}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - private
+      # Live DNS, SMTP and HTTPS checks need egress.
+      - default
+
+  db:
+    <<: *hardening
+    image: ${ROBIN_TOOLS_DB_IMAGE:?Set a reviewed PostgreSQL 18 image}
+    cpus: ${ROBIN_TOOLS_DB_CPUS:-1}
+    mem_limit: ${ROBIN_TOOLS_DB_MEMORY:-512m}
+    shm_size: 128m
+    stop_grace_period: 60s
+    environment:
+      POSTGRES_DB: robin_tools
+      POSTGRES_USER: robin_tools
+      POSTGRES_PASSWORD: ${ROBIN_TOOLS_DB_PASSWORD:?Set a strong database password}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U robin_tools -d robin_tools"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - private
+
+networks:
+  private:
+    internal: true
+
+volumes:
+  pgdata:

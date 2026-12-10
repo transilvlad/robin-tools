@@ -1,3 +1,4 @@
+# Local development of standalone mode: builds from source. Production is in deploy/; see the README.
 services:
   robin-tools:
     build:
