@@ -1,4 +1,4 @@
-![Robin TOOLS](doc/splash.jpg)
+![Robin Tools](doc/splash.jpg)
 
 Standalone federated module for Robin Admin with its own frontend runtime and extracted backend API.
 
