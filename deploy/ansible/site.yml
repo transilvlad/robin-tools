@@ -146,14 +146,6 @@
         version: "{{ robin_tools_repo_version }}"
         update: true
 
-    - name: Render Docker Compose file
-      ansible.builtin.template:
-        src: templates/docker-compose.yml.j2
-        dest: "{{ robin_tools_install_dir }}/docker-compose.yml"
-        owner: root
-        group: root
-        mode: "0644"
-
     - name: Render secret environment file
       ansible.builtin.template:
         src: templates/env.j2
@@ -163,9 +155,15 @@
         mode: "0600"
       no_log: true
 
-    - name: Build and start Robin Tools
+    - name: Build the standalone image
       ansible.builtin.command:
-        cmd: docker compose --env-file .env up -d --build --remove-orphans
+        cmd: docker build --pull -f Dockerfile.standalone -t "{{ robin_tools_image }}" .
+        chdir: "{{ robin_tools_release_dir }}"
+      changed_when: true
+
+    - name: Start Robin Tools
+      ansible.builtin.command:
+        cmd: docker compose --env-file .env -f app/deploy/compose.standalone.yaml up -d --remove-orphans
         chdir: "{{ robin_tools_install_dir }}"
       register: robin_tools_compose_up
       changed_when: robin_tools_compose_up.rc == 0

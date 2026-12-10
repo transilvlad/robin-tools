@@ -12,7 +12,8 @@ monitoring, and host hardening choices to your environment.
 ## What It Sets Up
 
 - Clones this repository to the target host
-- Builds and starts Robin Tools with Docker Compose using `Dockerfile.standalone`
+- Builds the standalone image from `Dockerfile.standalone` and runs it with the
+  repository's `deploy/compose.standalone.yaml`
 - Runs PostgreSQL as a private Compose service on an internal-only Docker network
 - Keeps database and auth secrets in a local `.env` file with `0600` mode
 - Binds the Robin Tools container to `127.0.0.1` by default
@@ -29,7 +30,6 @@ monitoring, and host hardening choices to your environment.
 | `group_vars/robin_tools.example.yml` | Non-secret settings |
 | `group_vars/robin_tools.vault.example.yml` | Secret variable names for Ansible Vault |
 | `site.yml` | Main playbook |
-| `templates/docker-compose.yml.j2` | Production-oriented Compose file |
 | `templates/env.j2` | Secret `.env` file rendered on the server |
 | `templates/nginx.conf.j2` | Nginx reverse proxy |
 | `templates/robin-tools.service.j2` | systemd boot integration for Compose |
@@ -85,6 +85,7 @@ Important settings in `group_vars/robin_tools.yml`:
 - `robin_tools_auth_mode`: `basic` (single-user login, recommended) or `none` (no login — trusted/offline use only)
 - `robin_tools_enable_letsencrypt`: whether Ansible should request a certificate
 - `robin_tools_enable_ufw`: whether Ansible should manage the firewall
+- `robin_tools_db_image`: the PostgreSQL 18 image; pin a reviewed digest
 
 By default the Robin Tools container only listens on `127.0.0.1:3003`; Nginx
 is the public entry point.
@@ -119,4 +120,5 @@ Change `robin_tools_repo_version` to a tag, branch, or commit, then rerun:
 ansible-playbook -i inventory.ini site.yml --ask-vault-pass
 ```
 
-The playbook updates the checkout and runs `docker compose up -d --build`.
+The playbook updates the checkout, rebuilds the image tagged with that version
+and restarts the stack.

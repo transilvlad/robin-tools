@@ -2,11 +2,9 @@
 
 ## Supported versions
 
-Robin Tools does not currently publish formal versioned releases beyond git
-tags. Security fixes are applied to the `main` branch and released as the
-current `latest` state of the project. If you are running an older tag or a
-fork, please update to the current `main` before reporting an issue, if
-practical, so we can confirm whether it is already fixed.
+Security fixes are provided for the latest release. If you run an older
+release or a fork, please check the latest release before reporting an issue,
+if practical, so we can confirm whether it is already fixed.
 
 ## Reporting a vulnerability
 
@@ -29,8 +27,8 @@ bounty program associated with this project.
 - Acknowledgment of your report within 5 business days.
 - An initial assessment (severity and next steps) within 14 days of
   acknowledgment.
-- Notification when a fix is merged to `main`, and credit in the fix's commit
-  or release notes if you would like it.
+- Notification when a fix is released, and credit in the release notes if you
+  would like it.
 
 ## Scope and areas of particular interest
 
@@ -44,8 +42,7 @@ SMTP/IMAP/POP3 port probing) that can run in two modes:
   identity assertion verified against operator-pinned Admin public keys.
 - **Standalone mode**: a self-contained deployment with its own bundled
   PostgreSQL database and single-user login (HTTP Basic Auth, or no auth for
-  trusted/offline use only). See the "Deployment modes" section of the
-  [README](README.md).
+  trusted/offline use only). See [Production](doc/production.md).
 
 Reports involving any of the following are especially welcome:
 

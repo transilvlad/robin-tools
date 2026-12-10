@@ -10,8 +10,11 @@ robin_tools_repo_version: main
 robin_tools_install_dir: /opt/robin-tools
 robin_tools_release_dir: "{{ robin_tools_install_dir }}/app"
 
-robin_tools_container_name: robin-tools
-robin_tools_db_container_name: robin-tools-db
+# The image is built on the host from Dockerfile.standalone at the checked-out version.
+robin_tools_image: "robin-tools-standalone:{{ robin_tools_repo_version }}"
+# Pin a reviewed PostgreSQL 18 image, preferably by digest.
+robin_tools_db_image: postgres:18-alpine
+robin_tools_project: robin-tools
 robin_tools_local_port: 3003
 robin_tools_bind_address: 127.0.0.1
 
@@ -19,9 +22,6 @@ robin_tools_bind_address: 127.0.0.1
 # none: no login at all — only for a fully trusted/offline deployment.
 robin_tools_auth_mode: basic
 robin_tools_auth_username: admin
-
-robin_tools_db_name: robin_tools
-robin_tools_db_user: robin_tools
 
 # Optional diagnostics tuning.
 robin_ptr_resolvers: ""

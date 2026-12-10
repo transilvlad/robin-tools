@@ -7,8 +7,8 @@ After=docker.service
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory={{ robin_tools_install_dir }}
-ExecStart=/usr/bin/docker compose --env-file .env up -d --build --remove-orphans
-ExecStop=/usr/bin/docker compose --env-file .env down
+ExecStart=/usr/bin/docker compose --env-file .env -f app/deploy/compose.standalone.yaml up -d --remove-orphans
+ExecStop=/usr/bin/docker compose --env-file .env -f app/deploy/compose.standalone.yaml down
 TimeoutStartSec=0
 
 [Install]
