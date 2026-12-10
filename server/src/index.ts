@@ -114,7 +114,7 @@ if (config.deploymentMode === 'standalone') {
   const staticDir = process.env.STATIC_DIR ?? path.join(currentDir, '../public');
   if (fs.existsSync(staticDir)) {
     app.use(express.static(staticDir, { index: false }));
-    app.get('*', staticFallbackRateLimiter, (_req, res) => {
+    app.get('/{*path}', staticFallbackRateLimiter, (_req, res) => {
       res.sendFile(path.join(staticDir, 'index.html'));
     });
   } else {
