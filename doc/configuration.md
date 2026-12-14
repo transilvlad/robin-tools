@@ -37,9 +37,10 @@ identity headers are not authorization credentials. See
 [the host protocol](https://github.com/transilvlad/robin-admin/blob/main/doc/module-protocol.md)
 for claims, upload policies, scoped directory access and lifecycle events.
 
-The replay cache supports one backend process with synchronized clocks. It
-rejects consumed assertions and tokens minted before startup; replicas need
-shared atomic storage.
+The verifier accepts each assertion once. Used assertion IDs are kept in the
+`robin_tools_module.module_identity_replay` table, so replicas share them and a
+restart does not reopen the replay window; while the database is unreachable,
+signed requests get 503. Clocks must be synchronized.
 
 ## Behaviour
 

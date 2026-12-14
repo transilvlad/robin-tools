@@ -4,9 +4,13 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { SignJWT, exportJWK } from 'jose';
 import {
   createIdentityVerifier,
+  createMemoryReplayStore,
+  createPostgresReplayStore,
   bodyDigest,
   identityHeadersDigest,
   IDENTITY_TYPE,
+  ReplayStoreUnavailableError,
+  type ReplayStore,
 } from './module-identity-protocol.js';
 
 const pair = generateKeyPairSync('ed25519');
@@ -111,5 +115,53 @@ test('rejects private key material in a trust document', () => {
       }),
       'example'
     )
+  );
+});
+test('the memory store drops expired IDs and refuses new ones when full', async () => {
+  const store = createMemoryReplayStore(2);
+  const now = Date.now();
+  assert.equal(await store.consume('a', now - 1), true);
+  assert.equal(await store.consume('b', now + 30000), true);
+  // 'a' has expired, so it no longer takes room.
+  assert.equal(await store.consume('c', now + 30000), true);
+  assert.equal(await store.consume('d', now + 30000), false);
+  assert.equal(await store.consume('b', now + 30000), false);
+});
+test('replicas sharing a durable store accept an assertion once between them, even one minted before they started', async () => {
+  const seen = new Set<string>();
+  const shared: ReplayStore = {
+    durable: true,
+    consume: async (jti: string) => !seen.has(jti) && Boolean(seen.add(jti)),
+  };
+  const assertion = await token();
+  const later = Date.now() + 1;
+  const first = createIdentityVerifier(trust, 'example', later, shared);
+  const second = createIdentityVerifier(trust, 'example', later, shared);
+  assert.equal((await first(assertion, 'POST', '/import?a=1', body)).role, 'admin');
+  await assert.rejects(second(assertion, 'POST', '/import?a=1', body), /replay/);
+});
+test('the PostgreSQL store inserts each ID once and reports an unreachable database', async () => {
+  const statements: string[] = [];
+  const inserted = new Set<string>();
+  let down = false;
+  const store = createPostgresReplayStore(async (text: string, params: unknown[]) => {
+    statements.push(text);
+    if (down) throw new Error('connect ECONNREFUSED');
+    if (text.startsWith('DELETE')) return { rowCount: 0 };
+    const fresh = !inserted.has(String(params[0]));
+    inserted.add(String(params[0]));
+    return { rowCount: fresh ? 1 : 0 };
+  }, 'module_identity_replay');
+  assert.equal(store.durable, true);
+  assert.equal(await store.consume('one', Date.now() + 30000), true);
+  assert.equal(await store.consume('one', Date.now() + 30000), false);
+  // Expired rows are deleted at most once a minute, not on every request.
+  assert.equal(statements.filter((text) => text.startsWith('DELETE')).length, 1);
+  down = true;
+  await assert.rejects(store.consume('two', Date.now() + 30000), ReplayStoreUnavailableError);
+  const verify = createIdentityVerifier(trust, 'example', 0, store);
+  await assert.rejects(
+    verify(await token(), 'POST', '/import?a=1', body),
+    ReplayStoreUnavailableError
   );
 });

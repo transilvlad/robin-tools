@@ -22,9 +22,17 @@ process.env.ROBIN_ADMIN_IDENTITY_TRUST_JSON = JSON.stringify({
   keys: [{ ...(await exportJWK(pair.publicKey)), kid: 'test' }],
 });
 
+let databaseDown = false;
 mock.module('../db/connection.js', {
   namedExports: {
-    query: async () => ({ rows: [], rowCount: 0 }),
+    // Each assertion is new to the replay table; other writes change nothing.
+    query: async (text: string) => {
+      if (databaseDown) throw new Error('connect ECONNREFUSED');
+      return {
+        rows: [],
+        rowCount: text.startsWith('INSERT INTO robin_tools_module.module_identity_replay') ? 1 : 0,
+      };
+    },
   },
 });
 
@@ -281,4 +289,15 @@ test('/mail-tests/mail-server-test/run maps an unparseable target to 400, not 50
     (result.body as { error?: string }).error,
     'A valid hostname, domain, or IP address is required'
   );
+});
+
+test('a signed request is answered 503, not 401, while the replay table is unreachable', async () => {
+  databaseDown = true;
+  try {
+    const response = await call('GET', '/settings');
+    assert.equal(response.status, 503);
+  } finally {
+    databaseDown = false;
+  }
+  assert.equal((await call('GET', '/settings')).status, 200);
 });

@@ -1,5 +1,6 @@
 import express from 'express';
-import { captureIdentityBody } from './services/module-identity-protocol.js';
+import { captureIdentityBody, replayTableStatements } from './services/module-identity-protocol.js';
+import { MODULE_IDENTITY_REPLAY_TABLE } from './middleware/auth.js';
 import rateLimit from 'express-rate-limit';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -182,6 +183,9 @@ async function ensureHistorySchema() {
     CREATE INDEX IF NOT EXISTS idx_robin_tools_check_history_admin_issue_subject
       ON robin_tools_module.check_history (admin_id, issue_id, subject_value, created_at DESC)
   `);
+  for (const statement of replayTableStatements(MODULE_IDENTITY_REPLAY_TABLE)) {
+    await query(statement);
+  }
 }
 
 async function shutdown() {

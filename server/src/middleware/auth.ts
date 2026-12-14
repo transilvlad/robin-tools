@@ -2,10 +2,14 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import type { NextFunction, Request, Response } from 'express';
 import { config } from '../config.js';
+import { query } from '../db/connection.js';
+import { logger } from '../logger.js';
 import {
   createIdentityVerifier,
+  createPostgresReplayStore,
   identityRequestBody,
   pinnedIdentityTrust,
+  ReplayStoreUnavailableError,
 } from '../services/module-identity-protocol.js';
 
 // Constant-time comparison: hashing first guarantees equal-length buffers so
@@ -165,6 +169,8 @@ function requireStandaloneAuth(req: Request, res: Response, next: NextFunction):
   next();
 }
 
+// Assertion IDs are kept in the database, so every replica refuses an assertion used on another.
+export const MODULE_IDENTITY_REPLAY_TABLE = 'robin_tools_module.module_identity_replay';
 let verifyIdentity: ReturnType<typeof createIdentityVerifier> | undefined;
 async function requireModuleAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const secret = req.header('x-robin-module-secret');
@@ -179,7 +185,9 @@ async function requireModuleAuth(req: Request, res: Response, next: NextFunction
   try {
     verifyIdentity ??= createIdentityVerifier(
       pinnedIdentityTrust(config.moduleIdentityTrust),
-      'robin-tools'
+      'robin-tools',
+      undefined,
+      createPostgresReplayStore(query, MODULE_IDENTITY_REPLAY_TABLE)
     );
     req.moduleAdmin = await verifyIdentity(
       req.get('x-robin-module-identity') ?? '',
@@ -188,7 +196,17 @@ async function requireModuleAuth(req: Request, res: Response, next: NextFunction
       identityRequestBody(req),
       (name) => req.get(name)
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof ReplayStoreUnavailableError) {
+      logger.warn('Refused a signed module request while its identity could not be checked', {
+        error: error.message,
+      });
+      res.status(503).json({
+        success: false,
+        error: 'Module identity cannot be checked while the database is unavailable',
+      });
+      return;
+    }
     res.status(401).json({
       success: false,
       error: 'Invalid signed module identity',
