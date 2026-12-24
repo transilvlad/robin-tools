@@ -20,7 +20,7 @@ ENV NODE_ENV=production
 WORKDIR /app
 
 RUN apk upgrade --no-cache \
-    && apk add --no-cache "busybox>=1.37.0-r31" "busybox-binsh>=1.37.0-r31" "ssl_client>=1.37.0-r31" "libcrypto3>=3.5.10-r0" "libssl3>=3.5.10-r0" "libexpat>=2.9.0-r0" \
+    && apk add --no-cache "busybox>=1.37.0-r34" "busybox-binsh>=1.37.0-r34" "ssl_client>=1.37.0-r34" "libcrypto3>=3.5.10-r0" "libssl3>=3.5.10-r0" "libexpat>=2.9.0-r0" \
     && rm -rf /usr/local/lib/node_modules/npm \
     /usr/local/bin/npm \
     /usr/local/bin/npx
