@@ -42,12 +42,10 @@ docker compose up -d --build
 Start Robin Admin first. The module mounts Admin's public identity volume
 read-only; `ROBIN_ADMIN_IDENTITY_VOLUME` selects another Admin project.
 
-In Robin Admin:
-
-- the **Modules** page lists Robin Tools before Sheriff is contacted, because
-  Admin seeds local bootstrap metadata;
-- module navigation appears only when the runtime is reachable;
-- Robin Tools uses Admin's sidebar for navigation, with in-page tabs.
+When the local bootstrap configuration includes Robin Tools, Admin lists it
+under **Modules** at startup. The sidebar entry appears when the module is
+active and reachable. Use the sidebar to open Tools and the tabs inside each
+page to switch views.
 
 ## Standalone mode
 
