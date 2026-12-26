@@ -14,6 +14,7 @@ import {
   startSenderEnrichmentCacheSweep,
   stopSenderEnrichmentCacheSweep,
 } from './services/sender-enrichment.js';
+import { startHistoryRetention, stopHistoryRetention } from './services/history-retention.js';
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -56,6 +57,12 @@ function assertProductionSecrets() {
       'Refusing to start Robin Tools in standalone mode with basic auth enabled but no ROBIN_TOOLS_AUTH_PASSWORD_HASH set.'
     );
   }
+}
+
+if (config.deploymentMode === 'standalone') {
+  // A trusted reverse proxy names the client, so failed logins and rate limits
+  // count per client. Anyone else's X-Forwarded-For is ignored.
+  app.set('trust proxy', ['loopback', ...config.trustedProxies]);
 }
 
 app.use(express.json({ limit: '512kb', verify: captureIdentityBody }));
@@ -190,6 +197,7 @@ async function ensureHistorySchema() {
 
 async function shutdown() {
   stopSenderEnrichmentCacheSweep();
+  stopHistoryRetention();
   await closePool();
   process.exit(0);
 }
@@ -206,6 +214,7 @@ async function start() {
 
   await ensureHistorySchema();
   startSenderEnrichmentCacheSweep();
+  startHistoryRetention(config.historyRetentionDays);
 
   app.listen(config.port, () => {
     logger.info(`Robin Tools backend listening on ${config.port}`, {

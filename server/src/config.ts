@@ -1,3 +1,5 @@
+import net from 'node:net';
+
 export type DeploymentMode = 'module' | 'standalone';
 export type StandaloneAuthMode = 'none' | 'basic';
 
@@ -15,7 +17,11 @@ export interface Config {
   proxySecret: string;
   moduleIdentityTrust: string;
   allowPrivateNetworkDiagnostics: boolean;
+  /** Days to keep check history; 0 keeps it until it is deleted by hand. */
+  historyRetentionDays: number;
   deploymentMode: DeploymentMode;
+  /** Reverse proxies, besides loopback, whose X-Forwarded-For names the client in standalone mode. */
+  trustedProxies: string[];
   standaloneAuth: {
     mode: StandaloneAuthMode;
     username: string;
@@ -46,6 +52,38 @@ function getEnvInt(key: string, fallback: number): number {
   return parsed;
 }
 
+function getHistoryRetentionDays(): number {
+  const key = 'ROBIN_TOOLS_HISTORY_RETENTION_DAYS';
+  const value = (process.env[key] ?? '').trim();
+  // Rows are deleted by this number, so a typo must not turn into another one.
+  if (value && !/^\d{1,5}$/.test(value)) {
+    throw new Error(`Invalid integer environment variable: ${key}`);
+  }
+  return Number(value);
+}
+
+// Only addresses and ranges: `true` or a hop count would let any client pick the
+// address that its failed logins are counted against.
+export function parseTrustedProxies(value: string): string[] {
+  if (!value.trim()) {
+    return [];
+  }
+  return value.split(',').map((item) => {
+    const proxy = item.trim();
+    const [address, prefix, ...rest] = proxy.split('/');
+    const family = address.includes('%') ? 0 : net.isIP(address);
+    const validPrefix =
+      prefix === undefined ||
+      (/^[1-9]\d{0,2}$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128));
+    if (!family || !validPrefix || rest.length > 0) {
+      throw new Error(
+        `Invalid ROBIN_TOOLS_TRUSTED_PROXIES entry "${proxy}": use IP addresses or CIDR ranges`
+      );
+    }
+    return proxy;
+  });
+}
+
 function getDeploymentMode(): DeploymentMode {
   const value = (process.env.DEPLOYMENT_MODE ?? 'module').toLowerCase();
   return value === 'standalone' ? 'standalone' : 'module';
@@ -72,7 +110,9 @@ export const config: Config = {
   allowPrivateNetworkDiagnostics: ['1', 'true', 'yes'].includes(
     (process.env.ROBIN_TOOLS_ALLOW_PRIVATE_PROBES ?? '').toLowerCase()
   ),
+  historyRetentionDays: getHistoryRetentionDays(),
   deploymentMode: getDeploymentMode(),
+  trustedProxies: parseTrustedProxies(getEnv('ROBIN_TOOLS_TRUSTED_PROXIES', '')),
   standaloneAuth: {
     mode: getStandaloneAuthMode(),
     username: getEnv('ROBIN_TOOLS_AUTH_USERNAME', 'admin'),

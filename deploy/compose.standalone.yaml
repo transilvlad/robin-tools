@@ -32,11 +32,14 @@ services:
       DB_USER: robin_tools
       DB_PASSWORD: ${ROBIN_TOOLS_DB_PASSWORD:?Set a strong database password}
       MODULE_PROXY_SECRET: ${ROBIN_TOOLS_MODULE_PROXY_SECRET:?Set a long random value}
+      # The reverse proxy on the host reaches the container from this network's gateway.
+      ROBIN_TOOLS_TRUSTED_PROXIES: ${ROBIN_TOOLS_TRUSTED_PROXIES-${ROBIN_TOOLS_GATEWAY:-10.213.47.1}}
       ROBIN_TOOLS_AUTH_MODE: ${ROBIN_TOOLS_AUTH_MODE:-basic}
       ROBIN_TOOLS_AUTH_USERNAME: ${ROBIN_TOOLS_AUTH_USERNAME:-admin}
       ROBIN_TOOLS_AUTH_PASSWORD_HASH: ${ROBIN_TOOLS_AUTH_PASSWORD_HASH:-}
       ROBIN_PTR_RESOLVERS: ${ROBIN_PTR_RESOLVERS:-}
       ROBIN_TOOLS_ALLOW_PRIVATE_PROBES: ${ROBIN_TOOLS_ALLOW_PRIVATE_PROBES:-false}
+      ROBIN_TOOLS_HISTORY_RETENTION_DAYS: ${ROBIN_TOOLS_HISTORY_RETENTION_DAYS:-0}
     depends_on:
       db:
         condition: service_healthy
@@ -70,6 +73,12 @@ services:
 networks:
   private:
     internal: true
+  default:
+    # Fixed, so that the gateway is a known address. Change both if the range is taken.
+    ipam:
+      config:
+        - subnet: ${ROBIN_TOOLS_SUBNET:-10.213.47.0/28}
+          gateway: ${ROBIN_TOOLS_GATEWAY:-10.213.47.1}
 
 volumes:
   pgdata:

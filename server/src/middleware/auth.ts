@@ -26,6 +26,8 @@ export type ModuleAdminRole = 'viewer' | 'editor' | 'admin';
 export interface ModuleAdminContext {
   adminId: number;
   uid?: string;
+  /** The verified principal; API keys share adminId 0 and differ only here. */
+  sub?: string;
   name: string;
   email: string;
   role: ModuleAdminRole;
@@ -100,13 +102,16 @@ function requireStandaloneAuth(req: Request, res: Response, next: NextFunction):
 
   const ip = clientIp(req);
 
-  const unauthorized = () => {
-    recordFailedAttempt(ip);
+  const requestCredentials = () => {
     res.set('WWW-Authenticate', 'Basic realm="Robin Tools", charset="UTF-8"');
     res.status(401).json({
       success: false,
       error: 'Authentication required',
     });
+  };
+  const unauthorized = () => {
+    recordFailedAttempt(ip);
+    requestCredentials();
   };
 
   const lockedUntil = isLockedOut(ip);
@@ -120,6 +125,11 @@ function requireStandaloneAuth(req: Request, res: Response, next: NextFunction):
   }
 
   const header = (req.header('authorization') ?? '').trim();
+  if (!header) {
+    // Browsers ask without credentials first, so this is not a login attempt.
+    requestCredentials();
+    return;
+  }
   const schemeEnd = header.indexOf(' ');
   if (schemeEnd <= 0 || header.slice(0, schemeEnd).toLowerCase() !== 'basic') {
     unauthorized();

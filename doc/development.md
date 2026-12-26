@@ -59,7 +59,9 @@ docker compose -f compose.standalone.yaml --env-file .env.standalone up -d --bui
 This starts one `robin-tools` container, with Express serving the API under
 `/api` and the frontend at `/`, plus a private PostgreSQL container on the
 internal Compose network. Open `http://localhost:3003`, or the port set in
-`ROBIN_TOOLS_PORT`.
+`ROBIN_TOOLS_PORT`. The port is published on `127.0.0.1`; see
+[Standalone authentication](configuration.md#standalone-authentication) before
+setting `ROBIN_TOOLS_BIND_ADDRESS` to another address.
 
 Generate the password hash with:
 

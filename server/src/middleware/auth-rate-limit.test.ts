@@ -106,3 +106,15 @@ test('a successful login clears prior failed attempts for that IP', () => {
   const followUp = attempt(ip, 'wrong-password');
   assert.equal(followUp.statusCode, 401);
 });
+
+test('requests without credentials are not failed logins', () => {
+  const ip = '203.0.113.40';
+  for (let i = 0; i < 20; i += 1) {
+    const res = fakeResponse();
+    requireAuth(fakeRequest(ip) as never, res as never, () => {});
+    assert.equal(res.statusCode, 401);
+    assert.ok(res.headers['WWW-Authenticate']);
+  }
+
+  assert.equal(attempt(ip, 'correct-horse-battery-staple').statusCode, null);
+});

@@ -47,6 +47,7 @@ services:
       ROBIN_ADMIN_IDENTITY_TRUST_FILE: /run/robin-admin-identity/trust.json
       ROBIN_PTR_RESOLVERS: ${ROBIN_PTR_RESOLVERS:-}
       ROBIN_TOOLS_ALLOW_PRIVATE_PROBES: ${ROBIN_TOOLS_ALLOW_PRIVATE_PROBES:-false}
+      ROBIN_TOOLS_HISTORY_RETENTION_DAYS: ${ROBIN_TOOLS_HISTORY_RETENTION_DAYS:-0}
     volumes:
       - admin-trust:/run/robin-admin-identity:ro
     networks:
