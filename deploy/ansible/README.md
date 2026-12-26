@@ -18,7 +18,8 @@ monitoring, and host hardening choices to your environment.
 - Keeps database and auth secrets in a local `.env` file with `0600` mode
 - Binds the Robin Tools container to `127.0.0.1` by default
 - Publishes the app through Nginx
-- Optionally obtains and renews Let's Encrypt certificates
+- Optionally obtains and renews Let's Encrypt certificates, reloading Nginx after
+  each renewal
 - Optionally enables UFW with SSH, HTTP, and HTTPS allowed
 - Fails early if production secrets still contain placeholder values
 
@@ -85,10 +86,15 @@ Important settings in `group_vars/robin_tools.yml`:
 - `robin_tools_auth_mode`: `basic` (single-user login, recommended) or `none` (no login — trusted/offline use only)
 - `robin_tools_enable_letsencrypt`: whether Ansible should request a certificate
 - `robin_tools_enable_ufw`: whether Ansible should manage the firewall
+- `robin_tools_history_retention_days`: days to keep check history; `0` keeps it until it is deleted by hand
+- `robin_tools_docker_subnet`, `robin_tools_docker_gateway`: the app container's network; change both if the range is taken on the host
 - `robin_tools_db_image`: the PostgreSQL 18 image; pin a reviewed digest
 
 By default the Robin Tools container only listens on `127.0.0.1:3003`; Nginx
-is the public entry point.
+is the public entry point. Robin Tools takes the client address from Nginx,
+which reaches the container from the gateway, so failed logins lock out one
+client and not everyone. Keep the container on a loopback address: anything
+that connects to its port directly from the host can claim any client address.
 
 ## 4. Run the Playbook
 
@@ -122,3 +128,9 @@ ansible-playbook -i inventory.ini site.yml --ask-vault-pass
 
 The playbook updates the checkout, rebuilds the image tagged with that version
 and restarts the stack.
+
+Versions after 1.2.0 give the app container a network with a fixed range,
+`robin_tools_docker_subnet`. Before it changes anything, the playbook compares
+the range with the other Docker networks and the routes of the host, and stops
+with a message if it is taken. Then set `robin_tools_docker_subnet` and
+`robin_tools_docker_gateway` to a free range and rerun.

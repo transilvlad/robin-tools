@@ -131,6 +131,28 @@
         state: started
         enabled: true
 
+    # Compose removes the old network before it creates the new one, so a range
+    # that is taken would leave the running application stopped.
+    - name: Check that the Docker network range is free
+      ansible.builtin.script:
+        cmd: >-
+          files/check_docker_subnet.py
+          {{ robin_tools_docker_subnet | default('10.213.47.0/28') | quote }}
+          {{ robin_tools_docker_gateway | default('10.213.47.1') | quote }}
+          {{ (robin_tools_project ~ '_default') | quote }}
+        executable: python3
+      register: robin_tools_subnet_check
+      changed_when: false
+      failed_when: false
+
+    - name: Stop before anything changes when the range is taken
+      ansible.builtin.assert:
+        that:
+          - robin_tools_subnet_check.rc == 0
+        fail_msg: >-
+          {{ robin_tools_subnet_check.stderr | trim }} Nothing was stopped.
+      when: robin_tools_subnet_check.rc is defined
+
     - name: Create installation directory
       ansible.builtin.file:
         path: "{{ robin_tools_install_dir }}"
@@ -236,6 +258,20 @@
         enabled: true
       when: robin_tools_enable_nginx | bool
 
+    # The certificate challenge needs port 80, also where UFW is already enabled.
+    - name: Allow HTTP through UFW
+      ansible.builtin.command:
+        cmd: ufw allow 80/tcp
+      changed_when: false
+      when: robin_tools_enable_ufw | bool and robin_tools_enable_nginx | bool
+
+    # Installing the package already started Nginx with the default site.
+    - name: Reload Nginx to serve the certificate challenge
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+      when: robin_tools_enable_nginx | bool and robin_tools_enable_letsencrypt | bool
+
     - name: Request Let's Encrypt certificate
       ansible.builtin.command:
         cmd: >-
@@ -247,6 +283,26 @@
           --non-interactive
       args:
         creates: "/etc/letsencrypt/live/{{ robin_tools_domain }}/fullchain.pem"
+      when: robin_tools_enable_nginx | bool and robin_tools_enable_letsencrypt | bool
+
+    - name: Create certbot deploy hook directory
+      ansible.builtin.file:
+        path: /etc/letsencrypt/renewal-hooks/deploy
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: robin_tools_enable_nginx | bool and robin_tools_enable_letsencrypt | bool
+
+    - name: Reload Nginx after certificate renewals
+      ansible.builtin.copy:
+        content: |
+          #!/bin/sh
+          systemctl reload nginx
+        dest: /etc/letsencrypt/renewal-hooks/deploy/robin-tools-nginx.sh
+        owner: root
+        group: root
+        mode: "0755"
       when: robin_tools_enable_nginx | bool and robin_tools_enable_letsencrypt | bool
 
     - name: Recheck certificate
@@ -283,12 +339,6 @@
         cmd: ufw allow OpenSSH
       changed_when: false
       when: robin_tools_enable_ufw | bool and robin_tools_ufw_allow_ssh | bool
-
-    - name: Allow HTTP through UFW
-      ansible.builtin.command:
-        cmd: ufw allow 80/tcp
-      changed_when: false
-      when: robin_tools_enable_ufw | bool and robin_tools_enable_nginx | bool
 
     - name: Allow HTTPS through UFW
       ansible.builtin.command:

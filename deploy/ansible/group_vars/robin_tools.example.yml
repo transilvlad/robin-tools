@@ -17,6 +17,10 @@ robin_tools_db_image: postgres:18-alpine
 robin_tools_project: robin-tools
 robin_tools_local_port: 3003
 robin_tools_bind_address: 127.0.0.1
+# Network of the app container. Change both if the range is taken on the host.
+# Nginx reaches the container from the gateway, the only proxy address trusted.
+robin_tools_docker_subnet: 10.213.47.0/28
+robin_tools_docker_gateway: 10.213.47.1
 
 # basic (recommended): single-user HTTP Basic Auth.
 # none: no login at all — only for a fully trusted/offline deployment.
@@ -26,6 +30,9 @@ robin_tools_auth_username: admin
 # Optional diagnostics tuning.
 robin_ptr_resolvers: ""
 robin_tools_allow_private_probes: false
+
+# Days to keep check history; 0 keeps it until it is deleted by hand.
+robin_tools_history_retention_days: 0
 
 robin_tools_enable_nginx: true
 robin_tools_enable_letsencrypt: true
