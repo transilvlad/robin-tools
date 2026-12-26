@@ -12,6 +12,8 @@ export function identityRequestBody(req: object): Buffer {
 }
 
 export const IDENTITY_TYPE = 'robin-module-identity+jwt';
+/** How far in the future an assertion may be issued, for hosts whose clocks differ slightly. */
+const IDENTITY_CLOCK_SKEW_MS = 5000;
 export function pinnedIdentityTrust(inline: string): string {
   const file = process.env.ROBIN_ADMIN_IDENTITY_TRUST_FILE;
   return file ? readFileSync(file, 'utf8') : inline;
@@ -207,11 +209,11 @@ export function createIdentityVerifier(
       !Number.isInteger(payload.exp) ||
       payload.exp! - payload.iat! > 60 ||
       payload.exp! <= payload.iat! ||
-      payload.iat! > Math.floor(now / 1000) ||
+      payload.iat! > Math.floor((now + IDENTITY_CLOCK_SKEW_MS) / 1000) ||
       typeof payload.issuedAtMs !== 'number' ||
       !Number.isInteger(payload.issuedAtMs) ||
       (!replay.durable && payload.issuedAtMs < startedAt) ||
-      payload.issuedAtMs > now ||
+      payload.issuedAtMs > now + IDENTITY_CLOCK_SKEW_MS ||
       Math.floor(payload.issuedAtMs / 1000) !== payload.iat ||
       typeof payload.jti !== 'string' ||
       !/^[0-9a-f-]{36}$/i.test(payload.jti) ||

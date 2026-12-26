@@ -76,6 +76,22 @@ for (const [label, changes] of Object.entries({
       createIdentityVerifier(trust, 'example', 0)(await token(changes), 'POST', '/import?a=1', body)
     );
   });
+test('accepts an assertion from a clock up to five seconds ahead, once', async (t) => {
+  // A whole second, so that the issue time is not rounded.
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const issued = (aheadMs: number) => {
+    const issuedAtMs = now + aheadMs;
+    const iat = Math.floor(issuedAtMs / 1000);
+    return token({ issuedAtMs, iat, exp: iat + 30 });
+  };
+  const verify = createIdentityVerifier(trust, 'example', 0);
+  const assertion = await issued(5000);
+  assert.equal((await verify(assertion, 'POST', '/import?a=1', body)).role, 'admin');
+  await assert.rejects(verify(assertion, 'POST', '/import?a=1', body), /replay/);
+  await assert.rejects(verify(await issued(5001), 'POST', '/import?a=1', body), /binding/);
+  await assert.rejects(verify(await issued(6000), 'POST', '/import?a=1', body), /binding/);
+});
 test('rejects another key, unknown kid, wrong token type and unsigned input', async () => {
   const verify = createIdentityVerifier(trust, 'example', 0);
   await assert.rejects(
