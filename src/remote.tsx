@@ -552,7 +552,7 @@ export function ModulePage({
     try {
       const payload = await fetchModuleJson<{
         result: CheckResult;
-        historyEntry: CheckHistoryEntry;
+        historyEntry: CheckHistoryEntry | null;
       }>('/checks/run', {
         method: 'POST',
         body: JSON.stringify({
@@ -560,15 +560,20 @@ export function ModulePage({
           targetType,
           targetValue,
           selector: toolKey === 'dkim' ? selector || undefined : undefined,
+          refresh: true,
         }),
       });
 
       setToolResult(payload.result);
-      setToolHistory((current) => {
-        const next = mergeHistory([payload.historyEntry], current);
-        saveLocalHistory(toolKey, mergeHistory([payload.historyEntry], loadLocalHistory(toolKey)));
-        return next;
-      });
+      // A check that could not be done has no history entry.
+      const { historyEntry } = payload;
+      if (historyEntry) {
+        setToolHistory((current) => {
+          const next = mergeHistory([historyEntry], current);
+          saveLocalHistory(toolKey, mergeHistory([historyEntry], loadLocalHistory(toolKey)));
+          return next;
+        });
+      }
 
       if (targetType === 'domain') {
         setToolDomainInput(targetValue);
@@ -608,7 +613,7 @@ export function ModulePage({
       if (toolKey === 'fcrdns') {
         const response = await fetchModuleJson<{ results: BulkIpResult[] }>('/ips/bulk-check', {
           method: 'POST',
-          body: JSON.stringify({ ips: entries }),
+          body: JSON.stringify({ ips: entries, refresh: true }),
         });
         setToolBulkIpResults(response.results);
         setToolBulkDomainResults([]);
@@ -621,6 +626,7 @@ export function ModulePage({
               domains: entries,
               selector: toolKey === 'dkim' ? toolSelectorInput.trim() || undefined : undefined,
               optionalChecks: context?.optionalChecks,
+              refresh: true,
             }),
           }
         );
@@ -655,17 +661,20 @@ export function ModulePage({
       const path = toolKey === 'rbl' ? '/reputation/rbl/run' : '/reputation/dbl/run';
       const payload = await fetchModuleJson<{
         result: CheckResult;
-        historyEntry: CheckHistoryEntry;
+        historyEntry: CheckHistoryEntry | null;
       }>(path, {
         method: 'POST',
         body: JSON.stringify({ targets: entries }),
       });
       setToolResult(payload.result);
-      setToolHistory((current) => {
-        const next = mergeHistory([payload.historyEntry], current);
-        saveLocalHistory(toolKey, next);
-        return next;
-      });
+      const { historyEntry } = payload;
+      if (historyEntry) {
+        setToolHistory((current) => {
+          const next = mergeHistory([historyEntry], current);
+          saveLocalHistory(toolKey, next);
+          return next;
+        });
+      }
     } catch (err) {
       setError((err as Error).message || `Failed to run ${toolDefinition.label} check`);
     } finally {
@@ -689,17 +698,24 @@ export function ModulePage({
     try {
       const payload = await fetchModuleJson<{
         result: CheckResult;
-        historyEntry: CheckHistoryEntry;
+        historyEntry: CheckHistoryEntry | null;
       }>('/mail-tests/message-analysis/run', {
         method: 'POST',
-        body: JSON.stringify({ inputKind: analysisInputKind, value: analysisInput }),
+        body: JSON.stringify({
+          inputKind: analysisInputKind,
+          value: analysisInput,
+          refresh: true,
+        }),
       });
       setToolResult(payload.result);
-      setToolHistory((current) => {
-        const next = mergeHistory([payload.historyEntry], current);
-        saveLocalHistory(toolKey, next);
-        return next;
-      });
+      const { historyEntry } = payload;
+      if (historyEntry) {
+        setToolHistory((current) => {
+          const next = mergeHistory([historyEntry], current);
+          saveLocalHistory(toolKey, next);
+          return next;
+        });
+      }
     } catch (err) {
       setError((err as Error).message || 'Failed to analyze message');
     } finally {
@@ -728,17 +744,20 @@ export function ModulePage({
     try {
       const payload = await fetchModuleJson<{
         result: CheckResult;
-        historyEntry: CheckHistoryEntry;
+        historyEntry: CheckHistoryEntry | null;
       }>('/mail-tests/mail-server-test/run', {
         method: 'POST',
         body: JSON.stringify({ target, ports }),
       });
       setToolResult(payload.result);
-      setToolHistory((current) => {
-        const next = mergeHistory([payload.historyEntry], current);
-        saveLocalHistory(toolKey, next);
-        return next;
-      });
+      const { historyEntry } = payload;
+      if (historyEntry) {
+        setToolHistory((current) => {
+          const next = mergeHistory([historyEntry], current);
+          saveLocalHistory(toolKey, next);
+          return next;
+        });
+      }
     } catch (err) {
       setError((err as Error).message || 'Failed to run mail server test');
     } finally {
@@ -927,13 +946,13 @@ export function ModulePage({
                 let ok: boolean;
                 switch (toolKey) {
                   case 'mx':
-                    ok = result.checks.mx;
+                    ok = Boolean(result.checks.mx);
                     break;
                   case 'spf':
-                    ok = result.checks.spf;
+                    ok = Boolean(result.checks.spf);
                     break;
                   case 'dmarc':
-                    ok = result.checks.dmarc;
+                    ok = Boolean(result.checks.dmarc);
                     break;
                   case 'dkim':
                     ok = Boolean(result.checks.dkim);
@@ -957,7 +976,13 @@ export function ModulePage({
                 return (
                   <tr key={result.domain}>
                     <th scope="row">{result.domain}</th>
-                    <td>{ok ? 'Pass' : 'Needs work'}</td>
+                    <td>
+                      {result.unchecked?.[toolKey]
+                        ? 'Could not be checked'
+                        : ok
+                          ? 'Pass'
+                          : 'Needs work'}
+                    </td>
                     <td>{result.issues.length}</td>
                   </tr>
                 );
@@ -987,7 +1012,9 @@ export function ModulePage({
               {toolBulkIpResults.map((result) => (
                 <tr key={result.sourceIp}>
                   <th scope="row">{result.sourceIp}</th>
-                  <td>{result.ptrHost ?? 'Missing'}</td>
+                  <td>
+                    {result.unchecked ? 'Could not be checked' : (result.ptrHost ?? 'Missing')}
+                  </td>
                   <td>{result.issues.length}</td>
                 </tr>
               ))}

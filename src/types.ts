@@ -109,14 +109,14 @@ export interface BulkDomainResult {
   domain: string;
   checkedAt: string;
   checks: {
-    mx: boolean;
-    spf: boolean;
-    dmarc: boolean;
+    mx: boolean | null;
+    spf: boolean | null;
+    dmarc: boolean | null;
     dkim: boolean | null;
-    mtaSts?: boolean;
-    tlsRpt?: boolean;
-    dane?: boolean;
-    bimi?: boolean;
+    mtaSts?: boolean | null;
+    tlsRpt?: boolean | null;
+    dane?: boolean | null;
+    bimi?: boolean | null;
   };
   records: {
     mxHosts: string[];
@@ -129,6 +129,8 @@ export interface BulkDomainResult {
     daneHosts?: string[];
   };
   issues: DomainIssue[];
+  /** Why checks could not be done, by tool. */
+  unchecked?: Record<string, string>;
 }
 
 export interface BulkIpResult {
@@ -139,6 +141,8 @@ export interface BulkIpResult {
   domains: string[];
   checkedAt: string;
   issues: DomainIssue[];
+  /** Why the IP could not be checked. */
+  unchecked?: string | null;
 }
 
 export interface BlocklistProvider {

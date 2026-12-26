@@ -362,6 +362,90 @@ describe('clipboard and mail-test behavior', () => {
   );
 });
 
+describe('live checks', () => {
+  it.each([
+    { button: 'Run MX check', endpoint: '/checks/run' },
+    { button: 'Run bulk MX', endpoint: '/domains/bulk-check' },
+  ])('asks the server for fresh DNS answers with $button', async ({ button, endpoint }) => {
+    vi.mocked(moduleApiFetch).mockClear();
+    render(
+      <ModulePage
+        routePath="mail-posture/mx"
+        navigate={vi.fn()}
+        currentAdmin={{ role: 'editor' }}
+      />
+    );
+    fireEvent.change(await screen.findByLabelText('Domain'), { target: { value: 'example.com' } });
+    fireEvent.change(screen.getByLabelText('Domains'), { target: { value: 'example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: button }));
+
+    const requests = () =>
+      vi.mocked(moduleApiFetch).mock.calls.filter(([, path]) => path === endpoint);
+    await waitFor(() => expect(requests()).toHaveLength(1));
+    expect(JSON.parse(String(requests()[0][2]?.body))).toMatchObject({ refresh: true });
+  });
+});
+
+describe('checks that could not be done', () => {
+  const failed = {
+    toolKind: 'mx',
+    targetType: 'domain',
+    targetValue: 'example.com',
+    selector: null,
+    status: 'error',
+    unchecked: true,
+    summary: 'example.com could not be checked: a DNS lookup got no answer.',
+    checkedAt: new Date().toISOString(),
+    records: [],
+    findings: [],
+  };
+
+  it('shows a result without a history entry and keeps it out of the history', async () => {
+    render(
+      <ModulePage
+        routePath="mail-posture/mx"
+        navigate={vi.fn()}
+        currentAdmin={{ role: 'editor' }}
+      />
+    );
+    fireEvent.change(await screen.findByLabelText('Domain'), { target: { value: 'example.com' } });
+    vi.mocked(moduleApiFetch).mockResolvedValueOnce({ result: failed, historyEntry: null });
+    fireEvent.click(screen.getByRole('button', { name: 'Run MX check' }));
+
+    expect(await screen.findByText(failed.summary)).toBeTruthy();
+    expect(document.querySelector('.rt-history-item')).toBeNull();
+  });
+
+  it.each([
+    {
+      route: 'mail-posture/mx',
+      field: 'Domains',
+      button: 'Run bulk MX',
+      result: {
+        domain: 'dead.example',
+        checks: { mx: null, spf: null, dmarc: null, dkim: null },
+        issues: [],
+        unchecked: { mx: 'MX dead.example timed out' },
+      },
+    },
+    {
+      route: 'mail-posture/fcrdns',
+      field: 'IP addresses',
+      button: 'Run bulk FCrDNS',
+      result: { sourceIp: '192.0.2.1', ptrHost: null, issues: [], unchecked: 'PTR timed out' },
+    },
+  ])('marks an unchecked bulk row on $route', async ({ route, field, button, result }) => {
+    render(<ModulePage routePath={route} navigate={vi.fn()} currentAdmin={{ role: 'editor' }} />);
+    fireEvent.change(await screen.findByLabelText(field), { target: { value: 'x' } });
+    vi.mocked(moduleApiFetch).mockResolvedValueOnce({ results: [result] });
+    fireEvent.click(screen.getByRole('button', { name: button }));
+
+    expect(await screen.findByText('Could not be checked')).toBeTruthy();
+    expect(screen.queryByText('Needs work')).toBeNull();
+    expect(screen.queryByText('Missing')).toBeNull();
+  });
+});
+
 describe('compact inspector results', () => {
   it('uses shared inspector rows for statuses, evidence, raw values, and history', async () => {
     render(
