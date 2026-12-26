@@ -1,7 +1,7 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import tls from 'node:tls';
-import { Router, type Request, type Response } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import ipaddr from 'ipaddr.js';
 import { config as runtimeConfig } from '../config.js';
@@ -10,14 +10,21 @@ import { logger } from '../logger.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireAdmin, requireEditor, requireViewer } from '../middleware/rbac.js';
 import {
+  checkSpfIp,
   getDomainDnsRecords,
-  ipMatchesSpf,
+  LookupFailedError,
+  lookupsCancelled,
   resolveFcrdns,
   resolvePtrHost,
+  runInLookupScope,
+  timedLookup,
+  unresolvedSpfTerms,
   withTimeout,
+  type LookupOptions,
+  type SnapshotCheck,
 } from '../services/sender-enrichment.js';
-import { publicProbeAddresses } from '../services/network-safety.js';
-import { resolveDnssecRecordCounts } from '../services/dns-records.js';
+import { publicProbeAddresses, resolveAddressRecords } from '../services/network-safety.js';
+import { isRawDnsMiss, resolveDnssecRecordCounts } from '../services/dns-records.js';
 
 const router = Router();
 const ROUTER_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -36,6 +43,15 @@ const routerRateLimiter = rateLimit({
 
 router.use(routerRateLimiter, requireAuth);
 router.use(requireViewer);
+
+// DNS lookups are shared fairly between users, and those still waiting when a
+// request ends are dropped.
+router.use((req: Request, res: Response, next: NextFunction) => {
+  const { sub, adminId } = req.moduleAdmin!;
+  const ended = new AbortController();
+  res.once('close', () => ended.abort());
+  runInLookupScope(sub ?? `admin:${adminId}`, ended.signal, next);
+});
 
 class ValidationError extends Error {}
 
@@ -57,22 +73,10 @@ function respondToCheckError(res: Response, error: unknown, fallbackMessage: str
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 120;
 const requestBuckets = new Map<number, { count: number; resetAt: number }>();
-const RATE_LIMITED_PATHS = new Set([
-  '/reputation/rbl/run',
-  '/reputation/dbl/run',
-  '/mail-tests/message-analysis/run',
-  '/mail-tests/mail-server-test/run',
-  '/checks/run',
-  '/domains/bulk-check',
-  '/ips/bulk-check',
-]);
 
-router.use((req: Request, res: Response, next) => {
-  if (!RATE_LIMITED_PATHS.has(req.path)) {
-    next();
-    return;
-  }
-
+// Mounted on each route that runs checks, so every spelling of a path that
+// reaches the route is counted.
+function checkRateLimiter(req: Request, res: Response, next: NextFunction) {
   const adminId = req.moduleAdmin!.adminId;
   const now = Date.now();
   const current = requestBuckets.get(adminId);
@@ -93,10 +97,11 @@ router.use((req: Request, res: Response, next) => {
   }
 
   next();
-});
+}
 
 type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 const HISTORY_LIMIT = 8;
+const SUBMITTED_HEADERS_KEY = 'headers';
 
 type DomainIssue = {
   severity: Severity;
@@ -152,6 +157,8 @@ type CheckResult = {
   records: CheckRecord[];
   findings: DomainIssue[];
   meta?: Record<string, unknown>;
+  /** A lookup this result depends on got no answer. Such a result is not saved. */
+  unchecked?: true;
 };
 
 type CheckHistoryEntry = {
@@ -201,6 +208,8 @@ type BlocklistHit = {
   txt: string[];
   error: string | null;
   disputed: boolean;
+  /** The provider was not asked successfully, so it neither listed nor cleared the target. */
+  unchecked: boolean;
 };
 
 type HeaderMap = Map<string, string[]>;
@@ -253,14 +262,14 @@ type DomainBulkResult = {
   domain: string;
   checkedAt: string;
   checks: {
-    mx: boolean;
-    spf: boolean;
-    dmarc: boolean;
+    mx: boolean | null;
+    spf: boolean | null;
+    dmarc: boolean | null;
     dkim: boolean | null;
-    mtaSts?: boolean;
-    tlsRpt?: boolean;
-    dane?: boolean;
-    bimi?: boolean;
+    mtaSts?: boolean | null;
+    tlsRpt?: boolean | null;
+    dane?: boolean | null;
+    bimi?: boolean | null;
   };
   records: {
     mxHosts: string[];
@@ -273,6 +282,8 @@ type DomainBulkResult = {
     daneHosts?: string[];
   };
   issues: DomainIssue[];
+  /** Why checks could not be done, by tool; their values above are null. */
+  unchecked: Partial<Record<ToolKind, string>>;
 };
 
 type IpBulkResult = {
@@ -283,12 +294,20 @@ type IpBulkResult = {
   domains: string[];
   checkedAt: string;
   issues: DomainIssue[];
+  /** Why the IP could not be checked; null when it was. */
+  unchecked: string | null;
 };
 
 const SETTINGS_KEY = 'tool-settings';
 const MAX_BLOCKLIST_TARGETS = 100;
 const MAX_BLOCKLIST_PROVIDERS = 50;
 const MAX_ANALYSIS_INPUT_CHARS = 200_000;
+const MAX_DOMAIN_LENGTH = 253;
+const MAX_DKIM_SIGNATURES = 20;
+const BULK_CONCURRENCY = 10;
+const LOOKUP_TIMEOUT_MS = 5000;
+// A DNSSEC check asks each name server in turn, with a timeout of its own.
+const DNSSEC_TIMEOUT_MS = 15_000;
 const DEFAULT_TOOL_SETTINGS: ToolSettings = {
   rblProviders: [
     {
@@ -777,6 +796,20 @@ async function listHistoryEntries(filters: {
   }));
 }
 
+// History keeps what a check found, not the message it was given: the submitted
+// headers and the parsed input, which repeats the whole message, are left out.
+function historyResult(result: CheckResult): CheckResult {
+  if (result.toolKind !== 'message-analysis') {
+    return result;
+  }
+  const { parsed: _parsed, ...meta } = result.meta ?? {};
+  return {
+    ...result,
+    records: result.records.filter((record) => record.key !== SUBMITTED_HEADERS_KEY),
+    meta,
+  };
+}
+
 async function createHistoryEntry(input: {
   adminId: number;
   issueId?: number | null;
@@ -786,7 +819,9 @@ async function createHistoryEntry(input: {
   targetValue: string;
   selector?: string | null;
   result: CheckResult;
-}): Promise<CheckHistoryEntry> {
+}): Promise<CheckHistoryEntry | null> {
+  if (input.result.unchecked) return null;
+  const stored = historyResult(input.result);
   const result = await query<{
     id: number;
     issue_id: number | null;
@@ -832,9 +867,9 @@ async function createHistoryEntry(input: {
       input.targetType,
       input.targetValue,
       input.selector ?? null,
-      input.result.status,
-      buildCheckHistorySummary(input.result),
-      JSON.stringify(input.result),
+      stored.status,
+      buildCheckHistorySummary(stored),
+      JSON.stringify(stored),
     ]
   );
 
@@ -888,12 +923,6 @@ function createResolver(servers: string[]): dns.Resolver {
   return resolver;
 }
 
-function isDnsMiss(error: unknown): boolean {
-  const code =
-    typeof error === 'object' && error ? String((error as { code?: unknown }).code ?? '') : '';
-  return ['ENODATA', 'ENOTFOUND', 'ENODOMAIN', 'NXDOMAIN', 'ETIMEOUT'].includes(code);
-}
-
 function isDnsxlErrorResponse(address: string): boolean {
   return /^127\.255\.255\./.test(address);
 }
@@ -927,12 +956,16 @@ async function resolveARecords(
   timeoutMs: number
 ): Promise<{ addresses: string[]; error: string | null }> {
   try {
-    const addresses = await withTimeout(resolver.resolve4(queryName), timeoutMs, `A ${queryName}`);
+    const addresses = await timedLookup(
+      () => resolver.resolve4(queryName),
+      timeoutMs,
+      `A ${queryName}`
+    );
     return { addresses, error: null };
   } catch (error) {
     return {
       addresses: [],
-      error: isDnsMiss(error) ? null : (error as Error).message || 'DNS lookup failed',
+      error: isRawDnsMiss(error) ? null : (error as Error).message || 'DNS lookup failed',
     };
   }
 }
@@ -943,7 +976,11 @@ async function resolveTxtRecords(
   timeoutMs: number
 ): Promise<string[]> {
   try {
-    const txt = await withTimeout(resolver.resolveTxt(queryName), timeoutMs, `TXT ${queryName}`);
+    const txt = await timedLookup(
+      () => resolver.resolveTxt(queryName),
+      timeoutMs,
+      `TXT ${queryName}`
+    );
     return txt.map((parts) => parts.join('')).filter(Boolean);
   } catch {
     return [];
@@ -973,6 +1010,7 @@ async function runDnsxlLookup(input: {
       txt,
       error: `Provider returned DNSxL error code ${errorResponses.join(', ')}`,
       disputed: false,
+      unchecked: false,
     };
   }
 
@@ -983,6 +1021,18 @@ async function runDnsxlLookup(input: {
       confirmResolver,
       input.settings.timeoutMs
     );
+    if (confirm.error) {
+      return {
+        provider: input.provider,
+        queryName: input.queryName,
+        listed: false,
+        responses: nonErrorResponses,
+        txt,
+        error: `Primary resolver saw a listing, but it could not be confirmed: ${confirm.error}`,
+        disputed: false,
+        unchecked: true,
+      };
+    }
     const confirmed = confirm.addresses.filter((address) => !isDnsxlErrorResponse(address));
     if (confirmed.length === 0) {
       return {
@@ -993,6 +1043,7 @@ async function runDnsxlLookup(input: {
         txt,
         error: 'Primary resolver saw a listing, but confirm resolvers did not.',
         disputed: true,
+        unchecked: false,
       };
     }
   }
@@ -1005,6 +1056,7 @@ async function runDnsxlLookup(input: {
     txt,
     error: primary.error,
     disputed: false,
+    unchecked: primary.error !== null,
   };
 }
 
@@ -1035,7 +1087,8 @@ function blocklistRecords(hits: BlocklistHit[]): CheckRecord[] {
     label: hit.provider.label,
     value: [
       `Query: ${hit.queryName}`,
-      hit.responses.length > 0 ? `A: ${hit.responses.join(', ')}` : 'A: clear',
+      hit.responses.length > 0 ? `A: ${hit.responses.join(', ')}` : null,
+      hit.responses.length === 0 ? `A: ${hit.unchecked ? 'could not be checked' : 'clear'}` : null,
       hit.txt.length > 0 ? `TXT: ${hit.txt.join(' | ')}` : null,
       hit.error ? `Note: ${hit.error}` : null,
     ]
@@ -1101,6 +1154,14 @@ async function runBlocklistCheck(input: {
   );
   const listedHits = hits.filter((hit) => hit.listed);
   const disputedHits = hits.filter((hit) => hit.disputed);
+  const uncheckedHits = hits.filter((hit) => hit.unchecked);
+  if (
+    uncheckedHits.length > 0 &&
+    listedHits.length === 0 &&
+    (uncheckedHits.length === hits.length || lookupsCancelled())
+  ) {
+    throw new LookupFailedError(uncheckedHits[0].error ?? 'DNS lookup failed');
+  }
   const errorHits = hits.filter((hit) => hit.error && !hit.disputed);
   const status: VerificationStatus =
     listedHits.length > 0
@@ -1116,12 +1177,13 @@ async function runBlocklistCheck(input: {
     targetValue,
     selector: null,
     status,
-    summary:
+    summary: `${
       listedHits.length > 0
         ? `${listedHits.length} of ${hits.length} ${input.kind.toUpperCase()} lookups returned listing responses.`
         : disputedHits.length > 0
           ? `No confirmed listings; ${disputedHits.length} lookup${disputedHits.length === 1 ? '' : 's'} were disputed.`
-          : `No ${input.kind.toUpperCase()} listings were found across ${hits.length} lookups.`,
+          : `No ${input.kind.toUpperCase()} listings were found across ${hits.length - uncheckedHits.length} lookups.`
+    }${uncheckedHits.length > 0 ? ` ${uncheckedHits.length} of ${hits.length} lookups could not be checked.` : ''}`,
     checkedAt: new Date().toISOString(),
     records: blocklistRecords(hits),
     findings: listedHits.map((hit) => ({
@@ -1139,6 +1201,7 @@ async function runBlocklistCheck(input: {
       })),
       listed: listedHits.length,
       disputed: disputedHits.length,
+      unchecked: uncheckedHits.length,
       errors: errorHits.length,
     },
   };
@@ -1191,10 +1254,13 @@ function parseHeaderMap(rawHeaders: string): HeaderMap {
       continue;
     }
     currentName = name;
-    headers.set(currentName, [
-      ...(headers.get(currentName) ?? []),
-      line.slice(separator + 1).trim(),
-    ]);
+    const value = line.slice(separator + 1).trim();
+    const values = headers.get(currentName);
+    if (values) {
+      values.push(value);
+    } else {
+      headers.set(currentName, [value]);
+    }
   }
   return headers;
 }
@@ -1272,23 +1338,66 @@ function extractUrls(value: string): string[] {
   return [...value.matchAll(/https?:\/\/[^\s<>"')]+/gi)].map((match) => match[0]).slice(0, 200);
 }
 
+// Finds dotted names in free text by walking the labels of each run of name
+// characters once. One pattern for a whole name retries every suffix of a long
+// run of labels, which lets a crafted message hold up the server.
+function domainCandidates(value: string): string[] {
+  const candidates: string[] = [];
+  for (const [run] of value.matchAll(/[a-z0-9_.-]+/gi)) {
+    const labels = run.split('.');
+    let index = 0;
+    while (index < labels.length - 1) {
+      // A name can begin inside a label (after `-`), and labels are at most 63 long.
+      const first = /\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.exec(labels[index].slice(-64))?.[0];
+      if (!first) {
+        index += 1;
+        continue;
+      }
+
+      let last = index;
+      let topLevel = '';
+      let next = index + 1;
+      for (; next < labels.length; next += 1) {
+        const ending = /^[a-z]{2,}\b/i.exec(labels[next])?.[0];
+        if (ending) {
+          last = next;
+          topLevel = ending;
+        }
+        if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(labels[next])) break;
+      }
+
+      if (topLevel) {
+        candidates.push([first, ...labels.slice(index + 1, last), topLevel].join('.'));
+        // The rest of the last label can begin another name.
+        labels[last] = labels[last].slice(topLevel.length);
+        index = last;
+      } else {
+        // No label up to here ends a name, so a later start before it cannot either.
+        index = next;
+      }
+    }
+  }
+  return candidates;
+}
+
 function extractDomains(value: string): string[] {
   const domains = new Set<string>();
-  for (const email of extractEmails(value)) {
-    const domain = parseDomain(email.slice(email.lastIndexOf('@') + 1));
+  const add = (candidate: string) => {
+    const domain = candidate.length <= MAX_DOMAIN_LENGTH ? parseDomain(candidate) : null;
     if (domain) domains.add(domain);
+  };
+  for (const email of extractEmails(value)) {
+    add(email.slice(email.lastIndexOf('@') + 1));
   }
   for (const url of extractUrls(value)) {
     try {
-      const domain = parseDomain(new URL(url).hostname);
-      if (domain) domains.add(domain);
+      add(new URL(url).hostname);
     } catch {
       // ignore malformed URLs from raw message text
     }
   }
-  for (const match of value.matchAll(/\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi)) {
-    const domain = parseDomain(match[0]);
-    if (domain) domains.add(domain);
+  for (const candidate of domainCandidates(value)) {
+    add(candidate);
   }
   return [...domains].slice(0, 200);
 }
@@ -1308,6 +1417,7 @@ function parseDkimSignatures(
   headers: HeaderMap
 ): Array<{ selector: string; domain: string; algorithm: string | null }> {
   return (headers.get('dkim-signature') ?? [])
+    .slice(0, MAX_DKIM_SIGNATURES)
     .map((value) => {
       const tags = new Map(
         value.split(';').map((part) => {
@@ -1324,7 +1434,7 @@ function parseDkimSignatures(
     .filter((item) => parseDomain(item.domain) && item.selector);
 }
 
-function parseMessageInput(
+export function parseMessageInput(
   inputKind: ParsedMessageInput['inputKind'],
   value: string
 ): ParsedMessageInput {
@@ -1403,7 +1513,8 @@ function statusFromFindings(findings: DomainIssue[]): VerificationStatus {
 async function runEmailAnalysis(
   inputKind: ParsedMessageInput['inputKind'],
   value: string,
-  settings: ToolSettings
+  settings: ToolSettings,
+  options: LookupOptions = {}
 ): Promise<CheckResult> {
   const parsed = parseMessageInput(inputKind, value);
   if (!parsed.domain && parsed.domains.length === 0 && parsed.ips.length === 0) {
@@ -1419,35 +1530,54 @@ async function runEmailAnalysis(
     parsed.dkimSelectors[0]?.selector ??
     null;
   const dnsResult = primaryDomain
-    ? await runBulkDomainChecks([primaryDomain], primaryDkimSelector, {
-        mtaSts: true,
-        tlsRpt: true,
-        dane: true,
-        bimi: true,
-      })
+    ? await runBulkDomainChecks(
+        [primaryDomain],
+        primaryDkimSelector,
+        {
+          mtaSts: true,
+          tlsRpt: true,
+          dane: true,
+          bimi: true,
+        },
+        options
+      )
     : [];
-  // Check all DKIM selectors against their respective domains
+  // Check the DKIM selectors against their respective domains
   const dkimResults = await Promise.all(
     parsed.dkimSelectors.map(async (sig) => {
-      const record = await resolveDkimRecord(sig.domain, sig.selector);
-      return { ...sig, record, resolved: Boolean(record) };
+      const { record, error } = await tryDkimRecord(sig.domain, sig.selector);
+      return { ...sig, record, resolved: Boolean(record), error };
     })
   );
+  const signatureCount = parsed.headers.get('dkim-signature')?.length ?? 0;
+  const unchecked = [
+    ...Object.entries(dnsResult[0]?.unchecked ?? {}).map(
+      ([toolKind, error]) => `${toolKind.toUpperCase()} of ${primaryDomain}: ${error}`
+    ),
+    ...dkimResults.flatMap(({ selector, domain, error }) =>
+      error ? [`DKIM selector ${selector} of ${domain}: ${error}`] : []
+    ),
+  ];
+  // Without providers there is nothing to check; a failed lookup must be reported.
+  const runOptionalBlocklistCheck = (kind: 'rbl' | 'dbl', targets: string[]) =>
+    runBlocklistCheck({ kind, targets, settings }).catch((error: unknown) => {
+      if (error instanceof LookupFailedError) {
+        unchecked.push(`${kind.toUpperCase()}: ${error.message}`);
+      }
+      return null;
+    });
   const dblTargets = parsed.domains.slice(0, MAX_BLOCKLIST_TARGETS);
   const dblResult =
-    dblTargets.length > 0
-      ? await runBlocklistCheck({ kind: 'dbl', targets: dblTargets, settings }).catch(() => null)
-      : null;
+    dblTargets.length > 0 ? await runOptionalBlocklistCheck('dbl', dblTargets) : null;
   const rblResult =
-    parsed.ips.length > 0
-      ? await runBlocklistCheck({ kind: 'rbl', targets: parsed.ips, settings }).catch(() => null)
-      : null;
+    parsed.ips.length > 0 ? await runOptionalBlocklistCheck('rbl', parsed.ips) : null;
   // Filter out "dkim_missing" if no selectors expected OR if any DKIM selector resolved
   const anyDkimResolved = dkimResults.some((r) => r.resolved);
   const dnsIssues =
     inputKind === 'domain' || inputKind === 'email' || anyDkimResolved
       ? (dnsResult[0]?.issues ?? []).filter((issue) => issue.code !== 'dkim_missing')
       : (dnsResult[0]?.issues ?? []);
+  const incomplete = unchecked.length > 0;
   const findings = [
     ...messageHeaderFindings(parsed),
     ...dnsIssues,
@@ -1463,11 +1593,13 @@ async function runEmailAnalysis(
         ? `${inputKind} input`
         : value.trim().slice(0, 255),
     selector: parsed.dkimSelectors[0]?.selector ?? null,
-    status: statusFromFindings(findings),
-    summary:
+    status: incomplete && findings.length === 0 ? 'warning' : statusFromFindings(findings),
+    ...(incomplete ? { unchecked: true as const } : {}),
+    summary: `${
       findings.length > 0
         ? `${findings.length} diagnostic finding${findings.length === 1 ? '' : 's'} found across parsed message evidence.`
-        : 'No blocking or publishing issues were found in the parsed diagnostic evidence.',
+        : 'No blocking or publishing issues were found in the parsed diagnostic evidence.'
+    }${incomplete ? ` ${unchecked.length} check${unchecked.length === 1 ? '' : 's'} could not be done.` : ''}`,
     checkedAt: new Date().toISOString(),
     records: [
       {
@@ -1487,6 +1619,18 @@ async function runEmailAnalysis(
         explanation:
           'Robin Tools extracted domains, IPs, and selectors from the submitted diagnostic input.',
       },
+      ...(incomplete
+        ? [
+            {
+              key: 'unchecked',
+              label: 'Could not be checked',
+              value: unchecked.join('\n'),
+              ok: null,
+              explanation:
+                'These lookups got no answer. That says nothing about the records; run the analysis again.',
+            },
+          ]
+        : []),
       ...(dnsResult[0]
         ? [
             {
@@ -1498,7 +1642,12 @@ async function runEmailAnalysis(
                     `${key.toUpperCase()}: ${val === true ? '✓' : val === false ? '✗' : '—'}`
                 )
                 .join('\n'),
-              ok: dnsResult[0].issues.length === 0,
+              ok:
+                dnsResult[0].issues.length > 0
+                  ? false
+                  : Object.keys(dnsResult[0].unchecked).length > 0
+                    ? null
+                    : true,
               explanation: `DNS posture checked for ${dnsResult[0].domain}.`,
             },
           ]
@@ -1511,11 +1660,19 @@ async function runEmailAnalysis(
               value: dkimResults
                 .map(
                   (r) =>
-                    `${r.selector}._domainkey.${r.domain}: ${r.resolved ? '✓ resolved' : '✗ not found'}`
+                    `${r.selector}._domainkey.${r.domain}: ${r.resolved ? '✓ resolved' : r.error ? '— could not be checked' : '✗ not found'}`
                 )
                 .join('\n'),
-              ok: dkimResults.every((r) => r.resolved),
-              explanation: 'DKIM selectors from message headers were verified against DNS.',
+              ok: dkimResults.every((r) => r.resolved)
+                ? true
+                : dkimResults.some((r) => !r.resolved && !r.error)
+                  ? false
+                  : null,
+              explanation: `DKIM selectors from message headers were verified against DNS.${
+                signatureCount > MAX_DKIM_SIGNATURES
+                  ? ` Only the first ${MAX_DKIM_SIGNATURES} of ${signatureCount} signatures were examined.`
+                  : ''
+              }`,
             },
           ]
         : []),
@@ -1542,7 +1699,7 @@ async function runEmailAnalysis(
           ]
         : []),
       {
-        key: 'headers',
+        key: SUBMITTED_HEADERS_KEY,
         label: 'Submitted headers',
         value: parsed.rawHeaders || null,
         ok: null,
@@ -1566,7 +1723,17 @@ async function resolveProbeAddresses(host: string, timeoutMs: number): Promise<s
   if (net.isIP(host) > 0) {
     return [host];
   }
-  const addresses = await withTimeout(dns.lookup(host, { all: true }), timeoutMs, `lookup ${host}`);
+  try {
+    return await timedLookup(() => resolveAddressRecords(host), timeoutMs, `A and AAAA ${host}`);
+  } catch (error) {
+    if (!isRawDnsMiss(error)) throw error;
+  }
+  // Names DNS does not have may still be in the hosts file.
+  const addresses = await timedLookup(
+    () => dns.lookup(host, { all: true }),
+    timeoutMs,
+    `lookup ${host}`
+  );
   return addresses.map((address) => address.address);
 }
 
@@ -1613,47 +1780,55 @@ function readSocket(socket: net.Socket, timeoutMs: number): Promise<string | nul
   });
 }
 
-function connectTls(
+// Resolves once the handshake is verified; a socket that fails or times out is destroyed.
+async function completeTlsHandshake(
+  socket: tls.TLSSocket,
+  timeoutMs: number,
+  label: string
+): Promise<tls.TLSSocket> {
+  try {
+    await withTimeout(
+      new Promise<void>((resolve, reject) => {
+        socket.once('secureConnect', resolve);
+        socket.once('error', reject);
+      }),
+      timeoutMs,
+      label
+    );
+    return socket;
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
+}
+
+export function connectTls(
   address: string,
   host: string,
   port: number,
   timeoutMs: number
 ): Promise<tls.TLSSocket> {
-  return withTimeout(
-    new Promise<tls.TLSSocket>((resolve, reject) => {
-      const socket = tls.connect(
-        {
-          host: address,
-          port,
-          servername: net.isIP(host) ? undefined : host,
-          rejectUnauthorized: true,
-        },
-        () => resolve(socket)
-      );
-      socket.once('error', reject);
-    }),
-    timeoutMs,
-    `TLS ${host}:${port}`
-  );
+  const socket = tls.connect({
+    host: address,
+    port,
+    servername: net.isIP(host) ? undefined : host,
+    rejectUnauthorized: true,
+  });
+  return completeTlsHandshake(socket, timeoutMs, `TLS ${host}:${port}`);
 }
 
-function upgradeTls(
+export function upgradeTls(
   socket: net.Socket,
   host: string,
   port: number,
   timeoutMs: number
 ): Promise<tls.TLSSocket> {
-  return withTimeout(
-    new Promise<tls.TLSSocket>((resolve, reject) => {
-      const wrapped = tls.connect(
-        { socket, servername: net.isIP(host) ? undefined : host, rejectUnauthorized: true },
-        () => resolve(wrapped)
-      );
-      wrapped.once('error', reject);
-    }),
-    timeoutMs,
-    `STARTTLS ${host}:${port}`
-  );
+  const wrapped = tls.connect({
+    socket,
+    servername: net.isIP(host) ? undefined : host,
+    rejectUnauthorized: true,
+  });
+  return completeTlsHandshake(wrapped, timeoutMs, `STARTTLS ${host}:${port}`);
 }
 
 function certSummary(socket: tls.TLSSocket): { subject: string | null; validTo: string | null } {
@@ -2136,7 +2311,8 @@ export async function runServerTest(
 ): Promise<CheckResult> {
   const dependencies: ServerTestDependencies = {
     resolveAddresses: resolveProbeAddresses,
-    resolveMx: dns.resolveMx,
+    resolveMx: (domain) =>
+      timedLookup(() => dns.resolveMx(domain), settings.timeoutMs, `MX ${domain}`),
     probe: probePort,
     allowPrivateNetworkDiagnostics: runtimeConfig.allowPrivateNetworkDiagnostics,
     ...overrides,
@@ -2150,6 +2326,7 @@ export async function runServerTest(
   try {
     addresses = await dependencies.resolveAddresses(target, settings.timeoutMs);
   } catch (error) {
+    if (error instanceof LookupFailedError) throw error;
     const detail = safeErrorDetail(error);
     return {
       toolKind: 'mail-server-test',
@@ -2232,6 +2409,7 @@ export async function runServerTest(
         )
         .map((item) => item.exchange.toLowerCase());
     } catch (error) {
+      if (error instanceof LookupFailedError) throw error;
       const code = errorCode(error);
       if (code !== 'ENODATA' && code !== 'ENOTFOUND') {
         const detail = safeErrorDetail(error);
@@ -2276,6 +2454,7 @@ export async function runServerTest(
     try {
       probeAddresses = await dependencies.resolveAddresses(probeHost, settings.timeoutMs);
     } catch (error) {
+      if (error instanceof LookupFailedError) throw error;
       const detail = safeErrorDetail(error);
       return {
         toolKind: 'mail-server-test',
@@ -2438,10 +2617,25 @@ export async function runServerTest(
 
 async function resolveDkimRecord(domain: string, selector: string): Promise<string | null> {
   try {
-    const records = await dns.resolveTxt(`${selector}._domainkey.${domain}`);
+    const name = `${selector}._domainkey.${domain}`;
+    const records = await timedLookup(() => dns.resolveTxt(name), LOOKUP_TIMEOUT_MS, `TXT ${name}`);
     return records.length > 0 ? records[0].join('') : null;
-  } catch {
-    return null;
+  } catch (error) {
+    if (isRawDnsMiss(error)) return null;
+    throw error;
+  }
+}
+
+/** For checks of several records, where one failed lookup must not hide the others. */
+async function tryDkimRecord(
+  domain: string,
+  selector: string
+): Promise<{ record: string | null; error: string | null }> {
+  try {
+    return { record: await resolveDkimRecord(domain, selector), error: null };
+  } catch (error) {
+    if (!(error instanceof LookupFailedError)) throw error;
+    return { record: null, error: error.message };
   }
 }
 
@@ -2449,35 +2643,38 @@ async function runDnsRecordCheck(
   toolKind: 'a' | 'aaaa' | 'cname' | 'ns' | 'txt' | 'ptr' | 'caa' | 'soa' | 'dnssec' | 'srv',
   targetValue: string
 ): Promise<CheckResult> {
+  const timed = <T>(resolve: () => Promise<T>, name = targetValue) =>
+    timedLookup(resolve, LOOKUP_TIMEOUT_MS, `${toolKind.toUpperCase()} ${name}`);
   const lookup: { label: string; resolve: () => Promise<string[]> } = {
     a: {
       label: 'A records',
-      resolve: () => dns.resolve4(targetValue),
+      resolve: () => timed(() => dns.resolve4(targetValue)),
     },
     aaaa: {
       label: 'AAAA records',
-      resolve: () => dns.resolve6(targetValue),
+      resolve: () => timed(() => dns.resolve6(targetValue)),
     },
     cname: {
       label: 'CNAME records',
-      resolve: () => dns.resolveCname(targetValue),
+      resolve: () => timed(() => dns.resolveCname(targetValue)),
     },
     ns: {
       label: 'NS records',
-      resolve: () => dns.resolveNs(targetValue),
+      resolve: () => timed(() => dns.resolveNs(targetValue)),
     },
     txt: {
       label: 'TXT records',
-      resolve: async () => (await dns.resolveTxt(targetValue)).map((parts) => parts.join('')),
+      resolve: async () =>
+        (await timed(() => dns.resolveTxt(targetValue))).map((parts) => parts.join('')),
     },
     ptr: {
       label: 'PTR records',
-      resolve: () => dns.reverse(targetValue),
+      resolve: () => timed(() => dns.reverse(targetValue)),
     },
     caa: {
       label: 'CAA records',
       resolve: async () =>
-        (await dns.resolveCaa(targetValue)).map((record) =>
+        (await timed(() => dns.resolveCaa(targetValue))).map((record) =>
           [
             record.issue ? `issue ${record.issue}` : null,
             record.issuewild ? `issuewild ${record.issuewild}` : null,
@@ -2492,7 +2689,7 @@ async function runDnsRecordCheck(
     soa: {
       label: 'SOA record',
       resolve: async () => {
-        const record = await dns.resolveSoa(targetValue);
+        const record = await timed(() => dns.resolveSoa(targetValue));
         return [
           `Primary nameserver: ${record.nsname}`,
           `Responsible mailbox: ${record.hostmaster}`,
@@ -2507,7 +2704,11 @@ async function runDnsRecordCheck(
     dnssec: {
       label: 'DNSSEC delegation and keys',
       resolve: async () => {
-        const { ds, dnskey } = await resolveDnssecRecordCounts(targetValue);
+        const { ds, dnskey } = await timedLookup(
+          () => resolveDnssecRecordCounts(targetValue),
+          DNSSEC_TIMEOUT_MS,
+          `DNSSEC ${targetValue}`
+        );
         return [`DS delegation records: ${ds}`, `DNSKEY records: ${dnskey}`];
       },
     },
@@ -2526,12 +2727,15 @@ async function runDnsRecordCheck(
         const records = await Promise.all(
           names.map(async (name) => {
             try {
-              const values = await dns.resolveSrv(`${name}.${targetValue}`);
+              const values = await timed(
+                () => dns.resolveSrv(`${name}.${targetValue}`),
+                `${name}.${targetValue}`
+              );
               return values.map(
                 (value) => `${name}: ${value.priority} ${value.weight} ${value.port} ${value.name}`
               );
             } catch (error) {
-              if (isDnsMiss(error)) return [];
+              if (isRawDnsMiss(error)) return [];
               throw error;
             }
           })
@@ -2588,13 +2792,58 @@ async function runDnsRecordCheck(
   };
 }
 
-async function runToolCheck(input: {
+/** The result of a check whose DNS lookup got no answer: an error, not a finding. */
+function uncheckedResult(
+  target: Pick<CheckResult, 'toolKind' | 'targetType' | 'targetValue'> & {
+    selector?: string | null;
+  },
+  error: LookupFailedError
+): CheckResult {
+  return {
+    toolKind: target.toolKind,
+    targetType: target.targetType,
+    targetValue: target.targetValue,
+    selector: target.selector ?? null,
+    status: 'error',
+    unchecked: true,
+    summary: `${target.targetValue} could not be checked: a DNS lookup got no answer.`,
+    checkedAt: new Date().toISOString(),
+    records: [
+      {
+        key: 'lookup-error',
+        label: 'DNS lookup',
+        value: `Could not be checked: ${error.message}`,
+        ok: null,
+        explanation: 'This says nothing about the record itself. Run the check again.',
+      },
+    ],
+    findings: [],
+  };
+}
+
+/** Turns a failed lookup into the result of the check; other errors stay errors. */
+function reportUnchecked(target: Parameters<typeof uncheckedResult>[0]) {
+  return (error: unknown): CheckResult => {
+    if (error instanceof LookupFailedError) return uncheckedResult(target, error);
+    throw error;
+  };
+}
+
+type ToolCheckInput = {
   toolKind: ToolKind;
   targetType: TargetType;
   targetValue: string;
   selector?: string | null;
   focusIp?: string | null;
-}): Promise<CheckResult> {
+  refresh: boolean;
+};
+
+async function runToolCheck(input: ToolCheckInput): Promise<CheckResult> {
+  return performToolCheck(input).catch(reportUnchecked(input));
+}
+
+async function performToolCheck(input: ToolCheckInput): Promise<CheckResult> {
+  const options: LookupOptions = { refresh: input.refresh };
   if (input.targetType === 'domain' && !parseDomain(input.targetValue)) {
     throw new ValidationError('A valid domain is required');
   }
@@ -2647,13 +2896,13 @@ async function runToolCheck(input: {
       input.targetType === 'raw'
         ? input.targetType
         : 'raw';
-    return runEmailAnalysis(inputKind, input.targetValue, settings);
+    return runEmailAnalysis(inputKind, input.targetValue, settings, options);
   }
 
   if (input.toolKind === 'fcrdns') {
     const [ptrHost, fcrdnsHost] = await Promise.all([
-      resolvePtrHost(input.targetValue).catch(() => null),
-      resolveFcrdns(input.targetValue).catch(() => null),
+      resolvePtrHost(input.targetValue, options),
+      resolveFcrdns(input.targetValue, options),
     ]);
     const findings: DomainIssue[] = [];
     if (!ptrHost) {
@@ -2711,8 +2960,11 @@ async function runToolCheck(input: {
   }
 
   const domain = input.targetValue;
-  const dnsSnapshot = await getDomainDnsRecords(domain);
+  const dnsSnapshot = await getDomainDnsRecords(domain, options);
   const checkedAt = dnsSnapshot.checkedAt.toISOString();
+  const lookupErrors: Partial<Record<ToolKind, string>> = dnsSnapshot.lookupErrors;
+  const lookupError = lookupErrors[input.toolKind];
+  if (lookupError) throw new LookupFailedError(lookupError);
 
   switch (input.toolKind) {
     case 'mx': {
@@ -2766,9 +3018,18 @@ async function runToolCheck(input: {
       };
     }
     case 'spf': {
-      const focusIpCovered = input.focusIp
-        ? ipMatchesSpf(input.focusIp, dnsSnapshot.spfAuthorized)
+      const focusIpCheck = input.focusIp
+        ? await checkSpfIp(
+            domain,
+            input.focusIp,
+            { rules: dnsSnapshot.spfRules, permerror: dnsSnapshot.spfPermerror },
+            options
+          )
         : null;
+      const focusIpCovered = focusIpCheck?.covered ?? null;
+      const spfPermerror = focusIpCheck?.permerror ?? dnsSnapshot.spfPermerror;
+      const unresolvedTerms = unresolvedSpfTerms(dnsSnapshot.spfRules);
+      const undetermined = `Whether SPF covers ${input.focusIp} could not be determined. It depends on terms that need the sender address or HELO name, or on reverse DNS that did not answer: ${focusIpCheck?.unresolved.join(', ')}.`;
       const findings: DomainIssue[] = [];
       if (!dnsSnapshot.spfRecord) {
         findings.push({
@@ -2777,12 +3038,19 @@ async function runToolCheck(input: {
           title: 'SPF record missing',
           detail: 'Publish an SPF record for the domain.',
         });
-      } else if (dnsSnapshot.spfPermerror) {
+      } else if (spfPermerror) {
         findings.push({
           severity: 'critical',
           code: 'spf_permerror',
           title: 'SPF permerror',
           detail: 'The SPF record could not be expanded cleanly.',
+        });
+      } else if (input.focusIp && focusIpCovered === null) {
+        findings.push({
+          severity: 'info',
+          code: 'spf_ip_undetermined',
+          title: 'SPF coverage not determined',
+          detail: undetermined,
         });
       } else if (input.focusIp && !focusIpCovered) {
         findings.push({
@@ -2804,7 +3072,7 @@ async function runToolCheck(input: {
         selector: null,
         status: !dnsSnapshot.spfRecord
           ? 'fail'
-          : dnsSnapshot.spfPermerror || (input.focusIp ? !focusIpCovered : false)
+          : spfPermerror || (input.focusIp ? !focusIpCovered : false)
             ? 'warning'
             : 'pass',
         summary: !dnsSnapshot.spfRecord
@@ -2812,8 +3080,10 @@ async function runToolCheck(input: {
           : input.focusIp
             ? focusIpCovered
               ? `SPF covers ${input.focusIp}.`
-              : `SPF does not cover ${input.focusIp}.`
-            : dnsSnapshot.spfPermerror
+              : focusIpCovered === null
+                ? `Whether SPF covers ${input.focusIp} could not be determined.`
+                : `SPF does not cover ${input.focusIp}.`
+            : spfPermerror
               ? 'SPF exists, but expansion failed.'
               : 'SPF is published and expands cleanly.',
         checkedAt,
@@ -2822,17 +3092,21 @@ async function runToolCheck(input: {
             key: 'spf-record',
             label: 'SPF record',
             value: dnsSnapshot.spfRecord,
-            ok: dnsSnapshot.spfRecord ? !dnsSnapshot.spfPermerror : false,
-            explanation: explainSpfRecord(dnsSnapshot.spfRecord, dnsSnapshot.spfPermerror),
+            ok: dnsSnapshot.spfRecord ? !spfPermerror : false,
+            explanation: explainSpfRecord(dnsSnapshot.spfRecord, spfPermerror),
           },
           {
             key: 'spf-authorized',
             label: 'Authorized IP ranges',
             value: authorizedValue,
             ok: authorizedValue ? true : null,
-            explanation: authorizedValue
-              ? 'Expanded SPF include, ip4, and ip6 mechanisms currently authorize these ranges.'
-              : 'No explicit authorized IP ranges could be expanded from the current SPF record.',
+            explanation:
+              (authorizedValue
+                ? 'Expanded SPF include, ip4, and ip6 mechanisms currently authorize these ranges.'
+                : 'No explicit authorized IP ranges could be expanded from the current SPF record.') +
+              (unresolvedTerms.length > 0
+                ? ` Not listed, because they depend on the sending IP or the message: ${unresolvedTerms.join(', ')}.`
+                : ''),
           },
           ...(input.focusIp
             ? [
@@ -2843,7 +3117,9 @@ async function runToolCheck(input: {
                   ok: focusIpCovered,
                   explanation: focusIpCovered
                     ? `${input.focusIp} is covered by the live SPF record.`
-                    : `${input.focusIp} is not covered by the live SPF record.`,
+                    : focusIpCovered === null
+                      ? undetermined
+                      : `${input.focusIp} is not covered by the live SPF record.`,
                 },
               ]
             : []),
@@ -2917,54 +3193,82 @@ async function runToolCheck(input: {
             ],
       };
     }
-    case 'mta-sts':
+    case 'mta-sts': {
+      const { mtaStsDnsRecord, mtaStsDnsValid, mtaStsPolicyText, mtaStsPolicyMode } = dnsSnapshot;
+      const usable = mtaStsDnsValid && mtaStsPolicyMode !== null;
+      const missing = !mtaStsDnsRecord && !mtaStsPolicyText;
+      const problem = missing
+        ? 'No MTA-STS TXT record or hosted policy was found.'
+        : !mtaStsDnsRecord
+          ? 'A policy is hosted, but no MTA-STS TXT record announces it, so senders ignore it.'
+          : !mtaStsDnsValid
+            ? 'Senders ignore the MTA-STS TXT record: there must be exactly one, in the form "v=STSv1; id=20260101T000000", with an id of up to 32 letters and digits.'
+            : !mtaStsPolicyText
+              ? 'The TXT record is published, but no policy could be retrieved over HTTPS. Senders do not follow redirects.'
+              : 'The hosted policy is not valid: it needs version STSv1, a known mode, max_age and, unless the mode is none, an mx.';
       return {
         toolKind: 'mta-sts',
         targetType: 'domain',
         targetValue: domain,
         selector: null,
-        status: dnsSnapshot.mtaStsDnsRecord || dnsSnapshot.mtaStsPolicyText ? 'pass' : 'fail',
-        summary:
-          dnsSnapshot.mtaStsDnsRecord || dnsSnapshot.mtaStsPolicyText
-            ? 'MTA-STS is configured.'
-            : 'No MTA-STS record or policy was found.',
+        status: !usable ? 'fail' : mtaStsPolicyMode === 'none' ? 'warning' : 'pass',
+        summary: usable
+          ? mtaStsPolicyMode === 'none'
+            ? 'MTA-STS is published but switched off (mode none).'
+            : `MTA-STS is configured in ${mtaStsPolicyMode} mode.`
+          : missing
+            ? 'No MTA-STS record or policy was found.'
+            : 'MTA-STS is published but does not work.',
         checkedAt,
         records: [
           {
             key: 'mta-sts-dns',
             label: 'MTA-STS DNS record',
-            value: dnsSnapshot.mtaStsDnsRecord,
-            ok: Boolean(dnsSnapshot.mtaStsDnsRecord),
+            value: mtaStsDnsRecord,
+            ok: mtaStsDnsValid,
             explanation: explainOptionalRecord(
               'MTA-STS TXT',
-              dnsSnapshot.mtaStsDnsRecord,
-              'The MTA-STS TXT record is published.'
+              mtaStsDnsRecord,
+              mtaStsDnsValid
+                ? 'The MTA-STS TXT record is published.'
+                : 'Senders ignore this: there must be exactly one record, with one valid id.'
             ),
           },
           {
             key: 'mta-sts-policy',
             label: 'MTA-STS policy',
-            value: dnsSnapshot.mtaStsPolicyText,
-            ok: Boolean(dnsSnapshot.mtaStsPolicyText),
+            value: mtaStsPolicyText,
+            ok: mtaStsPolicyMode === 'none' ? null : mtaStsPolicyMode !== null,
             explanation: explainOptionalRecord(
               'MTA-STS policy',
-              dnsSnapshot.mtaStsPolicyText,
-              'The hosted MTA-STS policy was retrieved successfully.'
+              mtaStsPolicyText,
+              mtaStsPolicyMode
+                ? `The hosted MTA-STS policy was retrieved successfully. Its mode is ${mtaStsPolicyMode}.`
+                : 'A document was retrieved, but it is not a valid MTA-STS policy.'
             ),
           },
         ],
-        findings:
-          dnsSnapshot.mtaStsDnsRecord || dnsSnapshot.mtaStsPolicyText
-            ? []
-            : [
+        findings: usable
+          ? mtaStsPolicyMode === 'none'
+            ? [
                 {
                   severity: 'medium',
-                  code: 'mta_sts_missing',
-                  title: 'MTA-STS missing',
-                  detail: 'No MTA-STS TXT record or hosted policy was found.',
+                  code: 'mta_sts_mode_none',
+                  title: 'MTA-STS switched off',
+                  detail: 'The policy mode is none, so senders do not require TLS for this domain.',
                 },
-              ],
+              ]
+            : []
+          : [
+              {
+                severity: 'medium',
+                code: missing ? 'mta_sts_missing' : 'mta_sts_broken',
+                title: missing ? 'MTA-STS missing' : 'MTA-STS does not work',
+                detail: problem,
+              },
+            ],
       };
+    }
     case 'tlsrpt':
       return {
         toolKind: 'tlsrpt',
@@ -3091,11 +3395,13 @@ function buildDomainIssues(
   domain: string,
   dnsSnapshot: Awaited<ReturnType<typeof getDomainDnsRecords>>,
   approvedSenders: Array<{ inCurrentSpf?: boolean; tlsFailureCount: number }>,
-  dkimChecks: Array<{ selector: string; record: string | null }>
+  dkimChecks: Array<{ selector: string; record: string | null; error: string | null }>
 ): DomainIssue[] {
   const issues: DomainIssue[] = [];
+  // Nothing is known about a record whose lookup failed.
+  const { lookupErrors } = dnsSnapshot;
 
-  if (dnsSnapshot.mxHosts.length === 0 && !dnsSnapshot.hasNullMx) {
+  if (!lookupErrors.mx && dnsSnapshot.mxHosts.length === 0 && !dnsSnapshot.hasNullMx) {
     issues.push({
       severity: 'high',
       code: 'mx_missing',
@@ -3103,7 +3409,9 @@ function buildDomainIssues(
       detail: `${domain} has no MX records.`,
     });
   }
-  if (!dnsSnapshot.spfRecord) {
+  if (lookupErrors.spf) {
+    // Neither missing nor broken.
+  } else if (!dnsSnapshot.spfRecord) {
     issues.push({
       severity: 'high',
       code: 'spf_missing',
@@ -3118,7 +3426,7 @@ function buildDomainIssues(
       detail: 'The SPF record could not be expanded cleanly.',
     });
   }
-  if (!dnsSnapshot.dmarcRecord) {
+  if (!lookupErrors.dmarc && !dnsSnapshot.dmarcRecord) {
     issues.push({
       severity: 'medium',
       code: 'dmarc_missing',
@@ -3126,7 +3434,7 @@ function buildDomainIssues(
       detail: 'Publish a DMARC policy and report destination.',
     });
   }
-  if (dkimChecks.length === 0 || dkimChecks.every((entry) => !entry.record)) {
+  if (dkimChecks.every((entry) => !entry.record && !entry.error)) {
     issues.push({
       severity: 'medium',
       code: 'dkim_missing',
@@ -3163,89 +3471,113 @@ function buildDomainIssues(
 async function runBulkDomainChecks(
   domains: string[],
   selector: string | null,
-  optionalChecks: OptionalCheckConfig
+  optionalChecks: OptionalCheckConfig,
+  options: LookupOptions
 ): Promise<DomainBulkResult[]> {
-  return Promise.all(
-    domains.map(async (domain) => {
-      const dnsSnapshot = await getDomainDnsRecords(domain);
-      const dkimRecord = selector ? await resolveDkimRecord(domain, selector) : null;
-      const issues = buildDomainIssues(
-        domain,
-        dnsSnapshot,
-        [],
-        selector ? [{ selector, record: dkimRecord }] : []
-      );
+  return mapLimited(domains, BULK_CONCURRENCY, async (domain) => {
+    const dnsSnapshot = await getDomainDnsRecords(domain, options);
+    const dkim = selector ? await tryDkimRecord(domain, selector) : null;
+    const dkimRecord = dkim?.record ?? null;
+    const { lookupErrors } = dnsSnapshot;
+    const unlessFailed = (check: SnapshotCheck, passed: boolean) =>
+      lookupErrors[check] ? null : passed;
+    const issues = buildDomainIssues(
+      domain,
+      dnsSnapshot,
+      [],
+      selector && dkim ? [{ selector, ...dkim }] : []
+    );
 
-      return {
-        domain,
-        checkedAt: dnsSnapshot.checkedAt.toISOString(),
-        checks: {
-          mx: dnsSnapshot.mxHosts.length > 0,
-          spf: Boolean(dnsSnapshot.spfRecord) && !dnsSnapshot.spfPermerror,
-          dmarc: Boolean(dnsSnapshot.dmarcRecord),
-          dkim: selector ? Boolean(dkimRecord) : null,
-          ...(optionalChecks.mtaSts
-            ? { mtaSts: Boolean(dnsSnapshot.mtaStsDnsRecord || dnsSnapshot.mtaStsPolicyText) }
-            : {}),
-          ...(optionalChecks.tlsRpt ? { tlsRpt: Boolean(dnsSnapshot.tlsRptRecord) } : {}),
-          ...(optionalChecks.dane ? { dane: Object.keys(dnsSnapshot.daneRecords).length > 0 } : {}),
-          ...(optionalChecks.bimi ? { bimi: Boolean(dnsSnapshot.bimiRecord) } : {}),
-        },
-        records: {
-          mxHosts: dnsSnapshot.mxHosts,
-          spfRecord: dnsSnapshot.spfRecord,
-          dmarcRecord: dnsSnapshot.dmarcRecord,
-          dkimRecord,
-          ...(optionalChecks.mtaSts
-            ? { mtaStsRecord: dnsSnapshot.mtaStsDnsRecord ?? dnsSnapshot.mtaStsPolicyText }
-            : {}),
-          ...(optionalChecks.tlsRpt ? { tlsRptRecord: dnsSnapshot.tlsRptRecord } : {}),
-          ...(optionalChecks.bimi ? { bimiRecord: dnsSnapshot.bimiRecord } : {}),
-          ...(optionalChecks.dane ? { daneHosts: Object.keys(dnsSnapshot.daneRecords) } : {}),
-        },
-        issues,
-      };
-    })
-  );
+    return {
+      domain,
+      checkedAt: dnsSnapshot.checkedAt.toISOString(),
+      checks: {
+        mx: unlessFailed('mx', dnsSnapshot.mxHosts.length > 0),
+        spf: unlessFailed('spf', Boolean(dnsSnapshot.spfRecord) && !dnsSnapshot.spfPermerror),
+        dmarc: unlessFailed('dmarc', Boolean(dnsSnapshot.dmarcRecord)),
+        dkim: !dkim || dkim.error ? null : Boolean(dkimRecord),
+        ...(optionalChecks.mtaSts
+          ? {
+              mtaSts: unlessFailed(
+                'mta-sts',
+                dnsSnapshot.mtaStsDnsValid &&
+                  dnsSnapshot.mtaStsPolicyMode !== null &&
+                  dnsSnapshot.mtaStsPolicyMode !== 'none'
+              ),
+            }
+          : {}),
+        ...(optionalChecks.tlsRpt
+          ? { tlsRpt: unlessFailed('tlsrpt', Boolean(dnsSnapshot.tlsRptRecord)) }
+          : {}),
+        ...(optionalChecks.dane
+          ? { dane: unlessFailed('dane', Object.keys(dnsSnapshot.daneRecords).length > 0) }
+          : {}),
+        ...(optionalChecks.bimi
+          ? { bimi: unlessFailed('bimi', Boolean(dnsSnapshot.bimiRecord)) }
+          : {}),
+      },
+      records: {
+        mxHosts: dnsSnapshot.mxHosts,
+        spfRecord: dnsSnapshot.spfRecord,
+        dmarcRecord: dnsSnapshot.dmarcRecord,
+        dkimRecord,
+        ...(optionalChecks.mtaSts
+          ? { mtaStsRecord: dnsSnapshot.mtaStsDnsRecord ?? dnsSnapshot.mtaStsPolicyText }
+          : {}),
+        ...(optionalChecks.tlsRpt ? { tlsRptRecord: dnsSnapshot.tlsRptRecord } : {}),
+        ...(optionalChecks.bimi ? { bimiRecord: dnsSnapshot.bimiRecord } : {}),
+        ...(optionalChecks.dane ? { daneHosts: Object.keys(dnsSnapshot.daneRecords) } : {}),
+      },
+      issues,
+      unchecked: { ...lookupErrors, ...(dkim?.error ? { dkim: dkim.error } : {}) },
+    };
+  });
 }
 
-async function runBulkIpChecks(ips: string[]): Promise<IpBulkResult[]> {
-  return Promise.all(
-    ips.map(async (sourceIp) => {
-      const [ptrHost, fcrdnsHost] = await Promise.all([
-        resolvePtrHost(sourceIp).catch(() => null),
-        resolveFcrdns(sourceIp).catch(() => null),
+async function runBulkIpChecks(ips: string[], options: LookupOptions): Promise<IpBulkResult[]> {
+  return mapLimited(ips, BULK_CONCURRENCY, async (sourceIp) => {
+    let ptrHost: string | null = null;
+    let fcrdnsHost: string | null = null;
+    let unchecked: string | null = null;
+    try {
+      [ptrHost, fcrdnsHost] = await Promise.all([
+        resolvePtrHost(sourceIp, options),
+        resolveFcrdns(sourceIp, options),
       ]);
+    } catch (error) {
+      if (!(error instanceof LookupFailedError)) throw error;
+      unchecked = error.message;
+    }
 
-      const issues: DomainIssue[] = [];
-      if (!ptrHost) {
-        issues.push({
-          severity: 'medium',
-          code: 'ptr_missing',
-          title: 'PTR record missing',
-          detail: `${sourceIp} does not currently have a PTR record.`,
-        });
-      }
-      if (ptrHost && !fcrdnsHost) {
-        issues.push({
-          severity: 'medium',
-          code: 'fcrdns_failed',
-          title: 'FCrDNS failed',
-          detail: 'The PTR hostname does not resolve back to the source IP.',
-        });
-      }
+    const issues: DomainIssue[] = [];
+    if (!ptrHost && !unchecked) {
+      issues.push({
+        severity: 'medium',
+        code: 'ptr_missing',
+        title: 'PTR record missing',
+        detail: `${sourceIp} does not currently have a PTR record.`,
+      });
+    }
+    if (ptrHost && !fcrdnsHost) {
+      issues.push({
+        severity: 'medium',
+        code: 'fcrdns_failed',
+        title: 'FCrDNS failed',
+        detail: 'The PTR hostname does not resolve back to the source IP.',
+      });
+    }
 
-      return {
-        sourceIp,
-        ptrHost,
-        fcrdnsHost,
-        fcrdnsAligned: Boolean(fcrdnsHost),
-        domains: [],
-        checkedAt: new Date().toISOString(),
-        issues,
-      };
-    })
-  );
+    return {
+      sourceIp,
+      ptrHost,
+      fcrdnsHost,
+      fcrdnsAligned: Boolean(fcrdnsHost),
+      domains: [],
+      checkedAt: new Date().toISOString(),
+      issues,
+      unchecked,
+    };
+  });
 }
 
 router.get('/context', async (_req: Request, res: Response) => {
@@ -3308,67 +3640,84 @@ router.put('/settings', requireAdmin, async (req: Request, res: Response) => {
   }
 });
 
-router.post('/reputation/rbl/run', requireEditor, async (req: Request, res: Response) => {
-  const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [req.body?.target];
-  const targets = parseIpArray(rawTargets);
-  if (targets.length === 0) {
-    return res.status(400).json({
-      success: false,
-      error: 'At least one valid IP address is required',
-    });
-  }
+router.post(
+  '/reputation/rbl/run',
+  checkRateLimiter,
+  requireEditor,
+  async (req: Request, res: Response) => {
+    const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [req.body?.target];
+    const targets = parseIpArray(rawTargets);
+    if (targets.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'At least one valid IP address is required',
+      });
+    }
 
-  try {
-    const settings = await getToolSettings();
-    const result = await runBlocklistCheck({ kind: 'rbl', targets, settings });
-    const historyEntry = await createHistoryEntry({
-      adminId: req.moduleAdmin!.adminId,
-      toolKind: 'rbl',
-      targetType: 'ip',
-      targetValue: targets.length === 1 ? targets[0] : `${targets.length} targets`,
-      result,
-    });
-    return res.json({
-      success: true,
-      data: { result, historyEntry },
-    });
-  } catch (error) {
-    return respondToCheckError(res, error, 'Failed to run RBL check');
+    try {
+      const settings = await getToolSettings();
+      const targetValue = targets.length === 1 ? targets[0] : `${targets.length} targets`;
+      const result = await runBlocklistCheck({ kind: 'rbl', targets, settings }).catch(
+        reportUnchecked({ toolKind: 'rbl', targetType: 'ip', targetValue })
+      );
+      const historyEntry = await createHistoryEntry({
+        adminId: req.moduleAdmin!.adminId,
+        toolKind: 'rbl',
+        targetType: 'ip',
+        targetValue,
+        result,
+      });
+      return res.json({
+        success: true,
+        data: { result, historyEntry },
+      });
+    } catch (error) {
+      return respondToCheckError(res, error, 'Failed to run RBL check');
+    }
   }
-});
+);
 
-router.post('/reputation/dbl/run', requireEditor, async (req: Request, res: Response) => {
-  const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [req.body?.target];
-  const extracted = typeof req.body?.text === 'string' ? extractDomains(req.body.text) : [];
-  const targets = parseDomainArray([...rawTargets, ...extracted]);
-  if (targets.length === 0) {
-    return res.status(400).json({
-      success: false,
-      error: 'At least one valid domain is required',
-    });
-  }
+router.post(
+  '/reputation/dbl/run',
+  checkRateLimiter,
+  requireEditor,
+  async (req: Request, res: Response) => {
+    const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [req.body?.target];
+    const extracted = typeof req.body?.text === 'string' ? extractDomains(req.body.text) : [];
+    const targets = parseDomainArray([...rawTargets, ...extracted]);
+    if (targets.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'At least one valid domain is required',
+      });
+    }
 
-  try {
-    const settings = await getToolSettings();
-    const result = await runBlocklistCheck({ kind: 'dbl', targets, settings });
-    const historyEntry = await createHistoryEntry({
-      adminId: req.moduleAdmin!.adminId,
-      toolKind: 'dbl',
-      targetType: 'domain',
-      targetValue: targets.length === 1 ? targets[0] : `${targets.length} targets`,
-      result,
-    });
-    return res.json({
-      success: true,
-      data: { result, historyEntry },
-    });
-  } catch (error) {
-    return respondToCheckError(res, error, 'Failed to run DBL check');
+    try {
+      const settings = await getToolSettings();
+      const targetValue = targets.length === 1 ? targets[0] : `${targets.length} targets`;
+      const result = await runBlocklistCheck({ kind: 'dbl', targets, settings }).catch(
+        reportUnchecked({ toolKind: 'dbl', targetType: 'domain', targetValue })
+      );
+      const historyEntry = await createHistoryEntry({
+        adminId: req.moduleAdmin!.adminId,
+        toolKind: 'dbl',
+        targetType: 'domain',
+        targetValue,
+        result,
+      });
+      return res.json({
+        success: true,
+        data: { result, historyEntry },
+      });
+    } catch (error) {
+      return respondToCheckError(res, error, 'Failed to run DBL check');
+    }
   }
-});
+);
 
 router.post(
   '/mail-tests/message-analysis/run',
+  checkRateLimiter,
   requireEditor,
   async (req: Request, res: Response) => {
     const inputKind = ['domain', 'email', 'headers', 'raw'].includes(req.body?.inputKind)
@@ -3384,7 +3733,9 @@ router.post(
 
     try {
       const settings = await getToolSettings();
-      const result = await runEmailAnalysis(inputKind, value, settings);
+      const result = await runEmailAnalysis(inputKind, value, settings, {
+        refresh: parseBoolean(req.body?.refresh),
+      });
       const historyEntry = await createHistoryEntry({
         adminId: req.moduleAdmin!.adminId,
         toolKind: 'message-analysis',
@@ -3405,6 +3756,7 @@ router.post(
 
 router.post(
   '/mail-tests/mail-server-test/run',
+  checkRateLimiter,
   requireEditor,
   async (req: Request, res: Response) => {
     const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
@@ -3420,7 +3772,16 @@ router.post(
       const requestedPorts = Array.isArray(req.body?.ports)
         ? sanitizePortList(req.body.ports, settings.serverPorts)
         : settings.serverPorts;
-      const result = await runServerTest(target, { ...settings, serverPorts: requestedPorts });
+      const result = await runServerTest(target, {
+        ...settings,
+        serverPorts: requestedPorts,
+      }).catch(
+        reportUnchecked({
+          toolKind: 'mail-server-test',
+          targetType: net.isIP(target) ? 'ip' : 'host',
+          targetValue: target,
+        })
+      );
       const historyEntry = await createHistoryEntry({
         adminId: req.moduleAdmin!.adminId,
         toolKind: 'mail-server-test',
@@ -3562,7 +3923,7 @@ router.delete('/checks/history', requireEditor, async (req: Request, res: Respon
   }
 });
 
-router.post('/checks/run', requireEditor, async (req: Request, res: Response) => {
+router.post('/checks/run', checkRateLimiter, requireEditor, async (req: Request, res: Response) => {
   const toolKind = parseToolKind(req.body?.toolKind);
   const targetType = parseTargetType(req.body?.targetType);
   const targetValue =
@@ -3587,6 +3948,7 @@ router.post('/checks/run', requireEditor, async (req: Request, res: Response) =>
       targetValue,
       selector,
       focusIp,
+      refresh: parseBoolean(req.body?.refresh),
     });
     const historyEntry = await createHistoryEntry({
       adminId: req.moduleAdmin!.adminId,
@@ -3612,90 +3974,104 @@ router.post('/checks/run', requireEditor, async (req: Request, res: Response) =>
 
 const MAX_BULK_TARGETS = 100;
 
-router.post('/domains/bulk-check', requireEditor, async (req: Request, res: Response) => {
-  const domains = parseDomainArray(req.body?.domains);
-  const selector =
-    typeof req.body?.selector === 'string'
-      ? req.body.selector
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9._-]+/g, '')
-      : null;
+router.post(
+  '/domains/bulk-check',
+  checkRateLimiter,
+  requireEditor,
+  async (req: Request, res: Response) => {
+    const domains = parseDomainArray(req.body?.domains);
+    const selector =
+      typeof req.body?.selector === 'string'
+        ? req.body.selector
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, '')
+        : null;
 
-  if (domains.length === 0) {
-    return res.status(400).json({
-      success: false,
-      error: 'At least one valid domain is required',
-    });
+    if (domains.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'At least one valid domain is required',
+      });
+    }
+
+    if (domains.length > MAX_BULK_TARGETS) {
+      return res.status(400).json({
+        success: false,
+        error: `At most ${MAX_BULK_TARGETS} domains per request`,
+      });
+    }
+
+    try {
+      const requested =
+        req.body?.optionalChecks && typeof req.body.optionalChecks === 'object'
+          ? (req.body.optionalChecks as Record<string, unknown>)
+          : {};
+      const optionalChecks: OptionalCheckConfig = {
+        mtaSts: parseBoolean(requested.mtaSts, true),
+        tlsRpt: parseBoolean(requested.tlsRpt, true),
+        dane: parseBoolean(requested.dane, true),
+        bimi: parseBoolean(requested.bimi, true),
+      };
+
+      const results = await runBulkDomainChecks(domains, selector, optionalChecks, {
+        refresh: parseBoolean(req.body?.refresh),
+      });
+      return res.json({
+        success: true,
+        data: {
+          results,
+        },
+      });
+    } catch (error) {
+      logger.error('Failed to run bulk domain checks', { detail: (error as Error).message });
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to run bulk domain checks',
+      });
+    }
   }
+);
 
-  if (domains.length > MAX_BULK_TARGETS) {
-    return res.status(400).json({
-      success: false,
-      error: `At most ${MAX_BULK_TARGETS} domains per request`,
-    });
+router.post(
+  '/ips/bulk-check',
+  checkRateLimiter,
+  requireEditor,
+  async (req: Request, res: Response) => {
+    const ips = parseIpArray(req.body?.ips);
+    if (ips.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'At least one valid IP address is required',
+      });
+    }
+
+    if (ips.length > MAX_BULK_TARGETS) {
+      return res.status(400).json({
+        success: false,
+        error: `At most ${MAX_BULK_TARGETS} IP addresses per request`,
+      });
+    }
+
+    try {
+      const results = await runBulkIpChecks(ips, {
+        refresh: parseBoolean(req.body?.refresh),
+      });
+      return res.json({
+        success: true,
+        data: {
+          results,
+        },
+      });
+    } catch (error) {
+      logger.error('Failed to run bulk IP checks', { detail: (error as Error).message });
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to run bulk IP checks',
+      });
+    }
   }
-
-  try {
-    const requested =
-      req.body?.optionalChecks && typeof req.body.optionalChecks === 'object'
-        ? (req.body.optionalChecks as Record<string, unknown>)
-        : {};
-    const optionalChecks: OptionalCheckConfig = {
-      mtaSts: parseBoolean(requested.mtaSts, true),
-      tlsRpt: parseBoolean(requested.tlsRpt, true),
-      dane: parseBoolean(requested.dane, true),
-      bimi: parseBoolean(requested.bimi, true),
-    };
-
-    const results = await runBulkDomainChecks(domains, selector, optionalChecks);
-    return res.json({
-      success: true,
-      data: {
-        results,
-      },
-    });
-  } catch (error) {
-    logger.error('Failed to run bulk domain checks', { detail: (error as Error).message });
-    return res.status(500).json({
-      success: false,
-      error: 'Failed to run bulk domain checks',
-    });
-  }
-});
-
-router.post('/ips/bulk-check', requireEditor, async (req: Request, res: Response) => {
-  const ips = parseIpArray(req.body?.ips);
-  if (ips.length === 0) {
-    return res.status(400).json({
-      success: false,
-      error: 'At least one valid IP address is required',
-    });
-  }
-
-  if (ips.length > MAX_BULK_TARGETS) {
-    return res.status(400).json({
-      success: false,
-      error: `At most ${MAX_BULK_TARGETS} IP addresses per request`,
-    });
-  }
-
-  try {
-    const results = await runBulkIpChecks(ips);
-    return res.json({
-      success: true,
-      data: {
-        results,
-      },
-    });
-  } catch (error) {
-    logger.error('Failed to run bulk IP checks', { detail: (error as Error).message });
-    return res.status(500).json({
-      success: false,
-      error: 'Failed to run bulk IP checks',
-    });
-  }
-});
+);
 
 // Catch-all for anything that didn't match a route above. This must stay
 // registered LAST so Express only reaches it when no earlier route matched.

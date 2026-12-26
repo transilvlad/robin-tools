@@ -7,7 +7,7 @@ import {
   type CacheEntry,
 } from './sender-enrichment.js';
 
-test('MTA-STS redirects share one absolute request deadline', () => {
+test('an MTA-STS policy request has one absolute deadline', () => {
   const deadline = createRequestDeadline(1_000, 10_000);
 
   assert.equal(deadline, 11_000);

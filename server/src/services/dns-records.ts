@@ -50,7 +50,7 @@ export async function resolveDnssecRecordCounts(
   return { ds: ds.length, dnskey: dnskey.length };
 }
 
-function isRawDnsMiss(error: unknown): boolean {
+export function isRawDnsMiss(error: unknown): boolean {
   const code =
     typeof error === 'object' && error ? String((error as { code?: unknown }).code ?? '') : '';
   return ['ENODATA', 'ENOTFOUND', 'ENODOMAIN', 'NXDOMAIN'].includes(code);
