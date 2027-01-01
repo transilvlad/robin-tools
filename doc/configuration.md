@@ -13,7 +13,7 @@ The frontend needs no environment variables in module mode.
 | `ROBIN_PTR_RESOLVERS` | No | Resolvers used for PTR lookups |
 | `ROBIN_TOOLS_ALLOW_PRIVATE_PROBES` | No | `true` allows probes of private and local networks; trusted labs only |
 | `ROBIN_TOOLS_HISTORY_RETENTION_DAYS` | No | Days to keep check history; `0` (default) keeps it until it is deleted by hand |
-| `ROBIN_TOOLS_TRUSTED_PROXIES` | No | Standalone mode: comma-separated IP addresses or CIDR ranges of reverse proxies to trust besides loopback |
+| `ROBIN_TOOLS_TRUSTED_PROXIES` | No | Standalone mode: comma-separated IP addresses or CIDR ranges of reverse proxies to trust besides loopback. Unset in the Compose files: the Docker gateway, only while the port is published on loopback |
 | `ROBIN_ADMIN_IDENTITY_TRUST_FILE`, `ROBIN_ADMIN_IDENTITY_TRUST_JSON` | Module mode | Pinned Robin Admin identity keys |
 
 Standalone mode adds `ROBIN_TOOLS_AUTH_MODE`, `ROBIN_TOOLS_AUTH_USERNAME` and
@@ -56,9 +56,13 @@ makes this check itself and stops before it changes anything.
 
 Any process on the host that connects to the published port also arrives from
 the gateway, so it can claim any client address. Keep the port on `127.0.0.1`,
-the default, so that others can only come through the proxy. If you publish it
-on another address, set `ROBIN_TOOLS_TRUSTED_PROXIES` to an empty value: Docker
-can pass outside connections through the gateway too.
+the default, so that others can only come through the proxy.
+
+If `ROBIN_TOOLS_BIND_ADDRESS` is another address, Docker can pass outside
+connections through the gateway too. The server then does not trust the gateway,
+says so in its log at start, and counts failed logins by the address that
+connects. To trust a reverse proxy in that layout, name it in
+`ROBIN_TOOLS_TRUSTED_PROXIES` yourself; a value you set is used as it is.
 
 ## Security model
 

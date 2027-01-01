@@ -31,7 +31,11 @@ services:
       # calling the API with the legacy module-proxy header scheme.
       MODULE_PROXY_SECRET: ${MODULE_PROXY_SECRET:?Set MODULE_PROXY_SECRET to any long random value}
       # The reverse proxy on the host reaches the container from this network's gateway.
-      ROBIN_TOOLS_TRUSTED_PROXIES: ${ROBIN_TOOLS_TRUSTED_PROXIES-${ROBIN_TOOLS_GATEWAY:-10.213.48.1}}
+      # Left at `default`, the server trusts that gateway only while the port below
+      # is published on loopback.
+      ROBIN_TOOLS_TRUSTED_PROXIES: ${ROBIN_TOOLS_TRUSTED_PROXIES-default}
+      ROBIN_TOOLS_BIND_ADDRESS: ${ROBIN_TOOLS_BIND_ADDRESS:-127.0.0.1}
+      ROBIN_TOOLS_GATEWAY: ${ROBIN_TOOLS_GATEWAY:-10.213.48.1}
       ROBIN_TOOLS_AUTH_MODE: ${ROBIN_TOOLS_AUTH_MODE:-basic}
       ROBIN_TOOLS_AUTH_USERNAME: ${ROBIN_TOOLS_AUTH_USERNAME:-admin}
       # Required when ROBIN_TOOLS_AUTH_MODE=basic. Generate with:

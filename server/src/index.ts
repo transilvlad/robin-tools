@@ -63,6 +63,14 @@ if (config.deploymentMode === 'standalone') {
   // A trusted reverse proxy names the client, so failed logins and rate limits
   // count per client. Anyone else's X-Forwarded-For is ignored.
   app.set('trust proxy', ['loopback', ...config.trustedProxies]);
+  if (
+    process.env.ROBIN_TOOLS_TRUSTED_PROXIES?.trim() === 'default' &&
+    config.trustedProxies.length === 0
+  ) {
+    logger.warn(
+      'The port is published outside loopback, so the Docker gateway is not trusted to name the client address; set ROBIN_TOOLS_TRUSTED_PROXIES to trust a reverse proxy'
+    );
+  }
 }
 
 app.use(express.json({ limit: '512kb', verify: captureIdentityBody }));

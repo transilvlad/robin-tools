@@ -84,6 +84,26 @@ export function parseTrustedProxies(value: string): string[] {
   });
 }
 
+// The Compose files send `default` when the owner set nothing. The gateway of the
+// container's network is then trusted only while the port is published on
+// loopback: on any other address Docker can pass outside connections through the
+// gateway, and each could name the address its failed logins are counted against.
+export function resolveTrustedProxies(
+  value: string,
+  bindAddress: string,
+  gateway: string
+): string[] {
+  if (value.trim() !== 'default') {
+    return parseTrustedProxies(value);
+  }
+  return isLoopback(bindAddress) ? parseTrustedProxies(gateway) : [];
+}
+
+export function isLoopback(address: string): boolean {
+  const value = address.trim().replace(/^\[|\]$/g, '');
+  return value === '' || value === '::1' || (net.isIPv4(value) && value.startsWith('127.'));
+}
+
 function getDeploymentMode(): DeploymentMode {
   const value = (process.env.DEPLOYMENT_MODE ?? 'module').toLowerCase();
   return value === 'standalone' ? 'standalone' : 'module';
@@ -112,7 +132,11 @@ export const config: Config = {
   ),
   historyRetentionDays: getHistoryRetentionDays(),
   deploymentMode: getDeploymentMode(),
-  trustedProxies: parseTrustedProxies(getEnv('ROBIN_TOOLS_TRUSTED_PROXIES', '')),
+  trustedProxies: resolveTrustedProxies(
+    getEnv('ROBIN_TOOLS_TRUSTED_PROXIES', ''),
+    getEnv('ROBIN_TOOLS_BIND_ADDRESS', ''),
+    getEnv('ROBIN_TOOLS_GATEWAY', '')
+  ),
   standaloneAuth: {
     mode: getStandaloneAuthMode(),
     username: getEnv('ROBIN_TOOLS_AUTH_USERNAME', 'admin'),
