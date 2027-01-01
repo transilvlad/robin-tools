@@ -3,6 +3,9 @@
 Usage: check_docker_subnet.py SUBNET GATEWAY OWN_NETWORK
 
 OWN_NETWORK may already hold the range: Compose replaces or keeps it.
+
+The message goes to standard output. Ansible runs scripts over SSH with a
+terminal, which has no separate standard error.
 """
 
 import ipaddress
@@ -19,6 +22,11 @@ ADVICE = (
 
 def run(*command):
     return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+def fail(message):
+    print(message)
+    sys.exit(1)
 
 
 def find_problem(subnet_text, gateway_text, own_name, networks, routes):
@@ -67,10 +75,10 @@ def main():
         family = "-6" if ":" in subnet else "-4"
         routes = json.loads(run("ip", family, "-json", "route", "show") or "[]")
     except subprocess.CalledProcessError as error:
-        sys.exit(f"The networks of this host could not be read: {error.stderr.strip()}.")
+        fail(f"The networks of this host could not be read: {error.stderr.strip()}.")
     problem = find_problem(subnet, gateway, own_name, networks, routes)
     if problem:
-        sys.exit(f"{problem} {ADVICE}")
+        fail(f"{problem} {ADVICE}")
 
 
 if __name__ == "__main__":

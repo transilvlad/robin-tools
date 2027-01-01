@@ -26,7 +26,8 @@ Standalone mode adds `ROBIN_TOOLS_AUTH_MODE`, `ROBIN_TOOLS_AUTH_USERNAME` and
 - `none`: no login. Only for a trusted local machine with no network exposure.
 
 Ten failed logins from one address within 15 minutes lock that address out until
-the 15 minutes end. A request without credentials is not a failed login. The
+the 15 minutes end. An IPv6 client is counted by its /64 network, as it can send
+from every address in it. A request without credentials is not a failed login. The
 client address is taken from `X-Forwarded-For` only when the connection comes
 from loopback or from `ROBIN_TOOLS_TRUSTED_PROXIES`. The server refuses to start
 if that setting holds anything but IP addresses and CIDR ranges.

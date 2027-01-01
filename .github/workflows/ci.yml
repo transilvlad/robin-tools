@@ -67,6 +67,13 @@ jobs:
           node-version: 26.14.0
       - run: node .github/scripts/validate-manifest.mjs
 
+  deployment:
+    name: Deployment scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 -m unittest discover deploy/ansible/tests
+
   secrets:
     name: Full-history secret scan
     runs-on: ubuntu-latest

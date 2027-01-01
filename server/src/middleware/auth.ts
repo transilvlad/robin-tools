@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import type { NextFunction, Request, Response } from 'express';
+import ipaddr from 'ipaddr.js';
 import { config } from '../config.js';
 import { query } from '../db/connection.js';
 import { logger } from '../logger.js';
@@ -57,10 +58,33 @@ const STANDALONE_ADMIN: ModuleAdminContext = {
 // window resets, regardless of whether the credentials would be correct.
 const LOGIN_ATTEMPT_WINDOW_MS = 15 * 60_000;
 const MAX_FAILED_ATTEMPTS = 10;
+const FAILED_ATTEMPT_SWEEP_INTERVAL_MS = 60_000;
 const failedAttempts = new Map<string, { count: number; resetAt: number }>();
+let nextFailedAttemptSweep = 0;
+
+// An IPv6 client has a whole /64 to send from, so its network is counted, not
+// each address.
+export function loginClientKey(ip: string): string {
+  try {
+    const address = ipaddr.process(ip);
+    return address.kind() === 'ipv6'
+      ? `${(address as ipaddr.IPv6).parts
+          .slice(0, 4)
+          .map((part) => part.toString(16))
+          .join(':')}::/64`
+      : address.toString();
+  } catch {
+    return ip;
+  }
+}
 
 function clientIp(req: Request): string {
-  return req.ip ?? req.socket?.remoteAddress ?? 'unknown';
+  return loginClientKey(req.ip ?? req.socket?.remoteAddress ?? 'unknown');
+}
+
+/** The clients with failed logins on record. */
+export function failedLoginClientCount(): number {
+  return failedAttempts.size;
 }
 
 function isLockedOut(ip: string): number | null {
@@ -80,6 +104,16 @@ function isLockedOut(ip: string): number | null {
 
 function recordFailedAttempt(ip: string): void {
   const now = Date.now();
+  // A client that never returns would stay on record for good: every client
+  // behind a trusted proxy has an entry of its own.
+  if (now >= nextFailedAttemptSweep) {
+    nextFailedAttemptSweep = now + FAILED_ATTEMPT_SWEEP_INTERVAL_MS;
+    for (const [client, bucket] of failedAttempts) {
+      if (bucket.resetAt <= now) {
+        failedAttempts.delete(client);
+      }
+    }
+  }
   const current = failedAttempts.get(ip);
   const bucket =
     !current || current.resetAt <= now

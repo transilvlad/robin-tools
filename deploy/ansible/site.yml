@@ -149,8 +149,11 @@
       ansible.builtin.assert:
         that:
           - robin_tools_subnet_check.rc == 0
+        # Over SSH the output of a script is all in stdout; stderr holds what
+        # the connection says.
         fail_msg: >-
-          {{ robin_tools_subnet_check.stderr | trim }} Nothing was stopped.
+          {{ (robin_tools_subnet_check.stdout | default('') | trim) or (robin_tools_subnet_check.stderr | default('') | trim) }}
+          Nothing was stopped.
       when: robin_tools_subnet_check.rc is defined
 
     - name: Create installation directory
